@@ -24,4 +24,4 @@ RUN php artisan cache:clear || true
 
 EXPOSE 10000
 
-CMD php artisan serve --host=0.0.0.0 --port=${PORT:-10000}
+CMD php artisan storage:link --force && php artisan serve --host=0.0.0.0 --port=${PORT:-10000}

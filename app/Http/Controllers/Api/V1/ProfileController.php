@@ -168,7 +168,7 @@ class ProfileController extends Controller
 
         $oldAvatarPath = $user->avatar_path;
 
-        $directory = 'avatars/' . $user->id;
+        $directory = 'supabase-avatars/' . $user->id;
 
         // ========================================================
         // UPLOAD IMAGE
@@ -179,7 +179,7 @@ class ProfileController extends Controller
 
             $path = $file->store(
                 $directory,
-                'public'
+                'supabase'
             );
 
             if (!$path) {
@@ -212,7 +212,7 @@ class ProfileController extends Controller
 
             // Delete newly uploaded file if database update fails
             try {
-                Storage::disk('public')->delete($path);
+                Storage::disk('supabase')->delete($path);
             } catch (\Throwable $cleanupError) {
                 report($cleanupError);
             }
@@ -238,7 +238,7 @@ class ProfileController extends Controller
             )
         ) {
             try {
-                Storage::disk('public')->delete(
+                Storage::disk('supabase')->delete(
                     $oldAvatarPath
                 );
             } catch (\Throwable $e) {
@@ -279,7 +279,11 @@ class ProfileController extends Controller
         $data['avatar_path'] = $user->avatar_path;
 
         $data['avatar_url'] = $user->avatar_path
-            ? url(Storage::disk('public')->url($user->avatar_path))
+            ? url(Storage::disk(
+                str_starts_with($user->avatar_path, 'supabase-avatars/')
+                    ? 'supabase'
+                    : 'public'
+            )->url($user->avatar_path))
             : null;
 
         return $data;

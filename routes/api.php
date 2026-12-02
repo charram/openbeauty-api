@@ -191,3 +191,8 @@ Route::prefix('v1/admin')
         Route::post('/clinics', [ClinicManagementController::class, 'store'])
             ->middleware('throttle:5,1');
     });
+
+Route::post(
+    'v1/admin/clinics/{clinic}/cover',
+    [\App\Http\Controllers\Api\V1\Admin\ClinicCoverController::class, 'store']
+)->middleware(['auth:sanctum', 'throttle:10,1']);

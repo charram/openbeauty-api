@@ -33,6 +33,22 @@ class ClinicContentController extends Controller
   ]);
   $payload=json_decode($validated['payload'],true);
   validator(['payload'=>$payload],['payload'=>['required','array']])->validate();
+  // Normalize service duration units.
+  if (isset($payload['services']) && is_array($payload['services'])) {
+   foreach ($payload['services'] as &$service) {
+    if (!is_array($service)) continue;
+    $duration = $service['duration'] ?? null;
+    if (is_string($duration) && preg_match(
+     '/^\s*([0-9]+)\s*(?:นาที|min(?:ute)?s?)?\s*$/iu',
+     $duration,
+     $matches
+    )) {
+     $service['duration'] = $matches[1];
+    }
+   }
+   unset($service);
+  }
+
   $fields=validator($payload['clinic'] ?? [],[
    'name'=>['required','string','max:255'], 'email'=>['nullable','email','max:255'],
    'phone'=>['nullable','string','max:30'],'website'=>['nullable','url:http,https','max:255'],

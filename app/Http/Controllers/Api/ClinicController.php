@@ -53,6 +53,8 @@ class ClinicController extends Controller
             ->orderBy('id')
             ->paginate((int) ($validated['per_page'] ?? 20));
 
+        foreach ($clinics->items() as $item) $item->upload_content = \App\Support\ClinicPresentation::publicContent($item->upload_content);
+
         return response()->json([
             'success' => true,
             'message' => 'Clinics retrieved successfully',
@@ -82,6 +84,7 @@ class ClinicController extends Controller
     public function show(string $clinic)
     {
         $row = Clinic::whereKey($clinic)->where('is_active', true)->firstOrFail();
+        $row->upload_content = \App\Support\ClinicPresentation::publicContent($row->upload_content);
         return response()->json(['success'=>true,'data'=>['clinic'=>$row->only([
             'id','name','description','logo','cover_image','phone','email','website',
             'line_id','country','province','district','subdistrict','postcode','address','open_time','close_time',

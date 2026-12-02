@@ -57,11 +57,14 @@ final class ClinicPresentation
                 $prefix.'normal_price' => ['nullable','numeric','min:0'],
                 $prefix.'terms' => ['nullable','string','max:5000'],
                 $prefix.'image' => ['nullable','string','max:2000'],
+                $prefix.'gallery' => ['sometimes','array','max:20'],
+                $prefix.'gallery.*' => ['string','max:2000'],
+                $prefix.'details' => ['sometimes','array'],
                 $prefix.'active' => ['required','boolean'],
                 $prefix.'start_date' => ['nullable','date_format:Y-m-d'],
                 $prefix.'end_date' => ['nullable','date_format:Y-m-d'],
                 $prefix.'service_ids' => ['sometimes','array','max:50'],
-                $prefix.'service_ids.*' => ['string','distinct',Rule::in($serviceIds)],
+                $prefix.'service_ids.*' => ['string',Rule::in($serviceIds)],
             ];
             if ($kind === 'packages') {
                 $rules[$prefix.'sessions'] = ['required','integer','min:1','max:1000'];
@@ -80,6 +83,8 @@ final class ClinicPresentation
         foreach (['promotions','packages'] as $kind) {
             foreach ($data[$kind] ?? [] as $i => $item) {
                 $v = validator($item, [
+                    'service_ids.*'=>['string','distinct',Rule::in($serviceIds)],
+                    'gallery.*'=>['string','max:2000','distinct'],
                     'end_date' => ['nullable', 'after_or_equal:'.($item['start_date'] ?? '1900-01-01')],
                     'normal_price' => ['nullable','numeric','gte:price'],
                     'price' => ['required','numeric','min:0'],
@@ -90,8 +95,28 @@ final class ClinicPresentation
                     ]);
                 }
                 $allowed = ['id','name','name_en','description','price','normal_price','terms','image',
-                    'active','start_date','end_date','service_ids'];
+                    'active','start_date','end_date','service_ids','gallery','details'];
                 if ($kind === 'packages') array_push($allowed,'sessions','valid_days');
+                if (isset($item['details'])) {
+                    $item['details'] = validator($item['details'],[
+                        'code'=>['nullable','string','max:100'],'category'=>['nullable','string','max:255'],
+                        'category_key'=>['nullable','string','max:100'],'suitable_key'=>['nullable','string','max:100'],
+                        'aftercare_key'=>['nullable','string','max:100'],'package_age_key'=>['nullable','string','max:100'],
+                        'duration'=>['nullable','string','max:100'],'suitable'=>['nullable','string','max:255'],
+                        'aftercare'=>['nullable','string','max:255'],'package_age'=>['nullable','string','max:100'],
+                        'include_vat'=>['sometimes','boolean'],'allow_installment'=>['sometimes','boolean'],
+                        'allow_transfer'=>['sometimes','boolean'],'advance_booking'=>['sometimes','boolean'],
+                        'is_promotion'=>['sometimes','boolean'],'booking_days'=>['nullable','integer','min:0','max:3650'],
+                        'valid_months'=>['nullable','integer','min:1','max:120'],
+                        'refund_policy'=>['nullable','string','max:5000'],
+                        'components'=>['sometimes','array','max:50'],
+                        'components.*.id'=>['required','string',Rule::in($serviceIds),'distinct'],
+                        'components.*.sessions'=>['required','integer','min:1','max:1000'],
+                        'components.*.interval_months'=>['required','integer','min:0','max:120'],
+                        'components.*.required'=>['required','boolean'],
+                    ])->validate();
+                    foreach ($item['details']['components'] ?? [] as $j=>$component) $item['details']['components'][$j]=array_intersect_key($component,array_flip(['id','sessions','interval_months','required']));
+                }
                 $data[$kind][$i] = array_intersect_key($item,array_flip($allowed));
             }
         }

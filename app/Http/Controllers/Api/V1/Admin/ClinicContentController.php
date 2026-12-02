@@ -69,7 +69,7 @@ class ClinicContentController extends Controller
             'gallery.*'=>['file','image','mimes:jpg,jpeg,png,webp','max:5120'],
             'service_images'=>['sometimes','array','max:50'],
             'service_images.*'=>['file','image','mimes:jpg,jpeg,png,webp','max:5120'],
-            'presentation_files'=>['sometimes','array','max:43'],
+            'presentation_files'=>['sometimes','array','max:100'],
         ]);
         $payload = json_decode($validated['payload'], true);
         validator(['payload'=>$payload], ['payload'=>['required','array']])->validate();
@@ -125,7 +125,12 @@ class ClinicContentController extends Controller
         $fileRules = [];
         $allowedFiles = ['branch_logo','map_image','video'];
         foreach (['promotions'=>'promo_', 'packages'=>'package_'] as $kind=>$prefix) {
-            foreach ($presentation[$kind] ?? [] as $entry) $allowedFiles[] = $prefix.$entry['id'];
+            foreach ($presentation[$kind] ?? [] as $entry) {
+                $allowedFiles[] = $prefix.$entry['id'];
+                foreach ($entry['gallery'] ?? [] as $token) {
+                    if (preg_match('/^new:([0-9]{1,2})$/',$token,$m)) $allowedFiles[]=$prefix.$entry['id'].'_g'.$m[1];
+                }
+            }
         }
         foreach ($request->file('presentation_files',[]) as $key=>$file) {
             if (!in_array($key,$allowedFiles,true)) throw ValidationException::withMessages(['presentation_files'=>'Unsupported media key.']);
@@ -185,9 +190,19 @@ class ClinicContentController extends Controller
                 foreach ($presentation[$kind] ?? [] as $i=>$entry) {
                     $key = $prefix.$entry['id'];
                     $old = $oldRows[$entry['id']]['image'] ?? null;
+                    $gallery=[];
+                    $oldGallery=array_merge($oldRows[$entry['id']]['gallery'] ?? [],$old?[$old]:[]);
+                    foreach ($entry['gallery'] ?? [] as $token) {
+                        if (preg_match('/^new:([0-9]{1,2})$/',$token,$m) && $request->hasFile('presentation_files.'.$key.'_g'.$m[1])) {
+                            $gallery[]=$store($request->file('presentation_files.'.$key.'_g'.$m[1]),$kind);
+                        } elseif (in_array($token,$oldGallery,true)) $gallery[]=$token;
+                        else throw ValidationException::withMessages(['presentation.'.$kind.'.'.$i.'.gallery'=>'Missing or unsupported package image. Reload before saving.']);
+                    }
+                    $presentation[$kind][$i]['gallery']=$gallery;
+
                     $presentation[$kind][$i]['image'] = $request->hasFile('presentation_files.'.$key)
                         ? $store($request->file('presentation_files.'.$key),$kind)
-                        : (($entry['image'] ?? null) === $old ? $old : null);
+                        : (($entry['image'] ?? null) === $old ? $old : (in_array($entry['image'] ?? null,$gallery,true)?$entry['image']:($gallery[0] ?? null)));
                 }
             }
             $content['presentation'] = $presentation;

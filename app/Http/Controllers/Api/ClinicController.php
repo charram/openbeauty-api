@@ -35,6 +35,7 @@ class ClinicController extends Controller
                 'rating',
                 'review_count',
                 'is_verified',
+                'upload_content',
             ]);
 
         if ($search !== '') {
@@ -78,9 +79,14 @@ class ClinicController extends Controller
     /**
      * Display the specified resource.
      */
-    public function show(string $id)
+    public function show(string $clinic)
     {
-        //
+        $row = Clinic::whereKey($clinic)->where('is_active', true)->firstOrFail();
+        return response()->json(['success'=>true,'data'=>['clinic'=>$row->only([
+            'id','name','description','logo','cover_image','phone','email','website',
+            'line_id','country','province','district','subdistrict','postcode','address','open_time','close_time',
+            'rating','review_count','is_verified','upload_content'
+        ])]]);
     }
 
     /**

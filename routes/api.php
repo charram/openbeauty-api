@@ -196,3 +196,9 @@ Route::post(
     'v1/admin/clinics/{clinic}/cover',
     [\App\Http\Controllers\Api\V1\Admin\ClinicCoverController::class, 'store']
 )->middleware(['auth:sanctum', 'throttle:10,1']);
+
+Route::middleware('auth:sanctum')->group(function () {
+ Route::get('v1/admin/clinics/{clinic}/content', [\App\Http\Controllers\Api\V1\Admin\ClinicContentController::class, 'show']);
+ Route::post('v1/admin/clinics/{clinic}/content', [\App\Http\Controllers\Api\V1\Admin\ClinicContentController::class, 'save'])->middleware('throttle:10,1');
+});
+Route::get('v1/clinics/{clinic}', [\App\Http\Controllers\Api\ClinicController::class, 'show']);

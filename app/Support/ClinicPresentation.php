@@ -99,6 +99,16 @@ final class ClinicPresentation
                 if ($kind === 'packages') array_push($allowed,'sessions','valid_days');
                 if (isset($item['details'])) {
                     $item['details'] = validator($item['details'],[
+                        'result_time'=>['nullable','string','max:255'],
+                        'longevity'=>['nullable','string','max:255'],
+                        'reason_1_title'=>['nullable','string','max:255'],
+                        'reason_1_body'=>['nullable','string','max:255'],
+                        'reason_2_title'=>['nullable','string','max:255'],
+                        'reason_2_body'=>['nullable','string','max:255'],
+                        'reason_3_title'=>['nullable','string','max:255'],
+                        'reason_3_body'=>['nullable','string','max:255'],
+                        'reason_4_title'=>['nullable','string','max:255'],
+                        'reason_4_body'=>['nullable','string','max:255'],
                         'code'=>['nullable','string','max:100'],'category'=>['nullable','string','max:255'],
                         'category_key'=>['nullable','string','max:100'],'suitable_key'=>['nullable','string','max:100'],
                         'aftercare_key'=>['nullable','string','max:100'],'package_age_key'=>['nullable','string','max:100'],

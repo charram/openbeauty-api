@@ -205,3 +205,5 @@ Route::get('v1/clinics/{clinic}', [\App\Http\Controllers\Api\ClinicController::c
 
 Route::put('v1/admin/clinics/{clinic}/publication', [\App\Http\Controllers\Api\V1\Admin\ClinicContentController::class, 'publish'])
     ->middleware(['auth:sanctum', 'throttle:10,1']);
+
+require __DIR__.'/clinic_bookings.php';

@@ -13,7 +13,20 @@ class ClinicBookingController extends Controller {
  public function mine(Request $r){return response()->json(['success'=>true,'data'=>$this->rows()->where('b.user_id',$r->user()->id)->orderByDesc('b.id')->paginate(50)]);}
  public function clinic(Request $r,Clinic $clinic){
   $this->clinicAccess($r,$clinic);
-  return response()->json(['success'=>true,'data'=>$this->rows()->join('users as u','u.id','=','b.user_id')->addSelect('u.name as customer_name','u.phone as customer_phone')->where('b.clinic_id',$clinic->id)->orderByDesc('b.id')->paginate(50)]);
+  // booking-profile-photos-v1: only after clinic ownership authorization.
+  $page=$this->rows()->join('users as u','u.id','=','b.user_id')->addSelect('u.name as customer_name','u.phone as customer_phone')->where('b.clinic_id',$clinic->id)->orderByDesc('b.id')->paginate(50);
+  $people=\App\Models\User::whereIn('id',$page->getCollection()->pluck('user_id')->unique())->get()->keyBy('id');
+  $page->getCollection()->transform(function($row)use($people){
+    $person=$people->get($row->user_id);
+    $path=$person?->avatar_path;
+    $row->customer_avatar_url=null;
+    if(is_string($path)&&$path!==''){
+      try{$row->customer_avatar_url=url(\Illuminate\Support\Facades\Storage::disk(str_starts_with($path,'supabase-avatars/')?'supabase':'public')->url($path));}
+      catch(\Throwable $error){$row->customer_avatar_url=null;}
+    }
+    return $row;
+  });
+  return response()->json(['success'=>true,'data'=>$page]);
  }
  private function resolve(Clinic $clinic,string $kind,string $id): array {
   abort_unless($clinic->is_active,404,'clinic_unavailable');

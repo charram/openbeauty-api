@@ -1,0 +1,175 @@
+<?php
+
+namespace App\Http\Controllers\Api\V1\SuperAdmin;
+
+use App\Http\Controllers\Controller;
+use App\Models\User;
+use App\Support\FinanceMoney;
+use App\Support\SuperAdminAccess;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
+
+class FinanceController extends Controller
+{
+    private function authorize(Request $request): void
+    {
+        $user = $request->user();
+        abort_unless($user, 401);
+        abort_unless(SuperAdminAccess::allows(User::find($user->getAuthIdentifier())), 403);
+    }
+
+    private function ready(): void
+    {
+        abort_unless(Schema::hasTable('finance_orders') && Schema::hasTable('finance_order_events'), 503, 'finance_schema_not_ready');
+    }
+
+    private function keys(Request $request, array $allowed): void
+    {
+        if (array_diff(array_keys($request->all()), $allowed)) {
+            throw ValidationException::withMessages(['request' => 'unsupported_finance_fields']);
+        }
+    }
+
+    private function response(array $data, int $status = 200)
+    {
+        return response()->json(['success' => true, 'data' => $data], $status)->header('Cache-Control', 'no-store, private');
+    }
+
+    private function row(object $row): array
+    {
+        $result = (array) $row;
+        foreach (['id', 'booking_id', 'user_id', 'clinic_id', 'amount_satang', 'commission_basis_points', 'commission_satang', 'gateway_fee_satang', 'clinic_payable_satang', 'version', 'created_by'] as $key) {
+            $result[$key] = $result[$key] === null ? null : (int) $result[$key];
+        }
+        $result['pricing_snapshot'] = json_decode($row->pricing_snapshot, true, 512, JSON_THROW_ON_ERROR);
+        // No provider has been integrated. A draft is never evidence of paid money.
+        $result['payout_approval_available'] = false;
+        return $result;
+    }
+
+    private function event(int $order, int $actor, string $action, ?array $before, array $after): void
+    {
+        DB::table('finance_order_events')->insert([
+            'finance_order_id' => $order, 'actor_id' => $actor, 'action' => $action,
+            'before_values' => $before === null ? null : json_encode($before, JSON_THROW_ON_ERROR),
+            'after_values' => json_encode($after, JSON_THROW_ON_ERROR), 'created_at' => now(),
+        ]);
+    }
+
+    public function overview(Request $request)
+    {
+        $this->authorize($request);
+        $this->ready();
+        return $this->response([
+            'as_of' => now()->toIso8601String(), 'currency' => 'THB', 'unit' => 'satang',
+            'scope' => 'finance_order_drafts', 'funds_flow' => 'company_receives_then_pays_clinic',
+            'provider_connected' => false, 'collection_enabled' => false, 'payout_enabled' => false,
+            'orders_total' => DB::table('finance_orders')->count(),
+            'unpaid_orders_total' => DB::table('finance_orders')->where('payment_status', 'unpaid')->count(),
+            'unpaid_quoted_amount_satang' => (int) DB::table('finance_orders')->where('payment_status', 'unpaid')->sum('amount_satang'),
+            'orders_missing_terms' => DB::table('finance_orders')->whereNull('commission_basis_points')->count(),
+            'received_amount_satang' => null, 'bank_received_amount_satang' => null,
+            'platform_revenue_satang' => null, 'clinic_paid_amount_satang' => null,
+        ]);
+    }
+
+    public function index(Request $request)
+    {
+        $this->authorize($request);
+        $this->ready();
+        $data = $request->validate([
+            'page' => ['nullable', 'integer', 'min:1'], 'per_page' => ['nullable', 'integer', 'min:1', 'max:50'],
+            'clinic_id' => ['nullable', 'integer', 'exists:clinics,id'],
+        ]);
+        $query = DB::table('finance_orders');
+        if (isset($data['clinic_id'])) { $query->where('clinic_id', $data['clinic_id']); }
+        $page = $query->orderByDesc('id')->paginate((int) ($data['per_page'] ?? 20));
+        return $this->response([
+            'orders' => array_map(fn ($row) => $this->row($row), $page->items()),
+            'pagination' => ['current_page' => $page->currentPage(), 'last_page' => $page->lastPage(), 'per_page' => $page->perPage(), 'total' => $page->total()],
+        ]);
+    }
+
+    public function show(Request $request, int $order)
+    {
+        $this->authorize($request);
+        $this->ready();
+        $row = DB::table('finance_orders')->where('id', $order)->first();
+        abort_unless($row, 404);
+        $events = DB::table('finance_order_events')->where('finance_order_id', $order)->orderByDesc('id')->limit(100)->get()->map(function ($event) {
+            return ['id' => (int) $event->id, 'actor_id' => (int) $event->actor_id, 'action' => $event->action,
+                'before_values' => $event->before_values === null ? null : json_decode($event->before_values, true, 512, JSON_THROW_ON_ERROR),
+                'after_values' => json_decode($event->after_values, true, 512, JSON_THROW_ON_ERROR), 'created_at' => $event->created_at];
+        });
+        return $this->response(['order' => $this->row($row), 'events' => $events]);
+    }
+
+    public function store(Request $request)
+    {
+        $this->authorize($request);
+        $this->ready();
+        $this->keys($request, ['booking_id']);
+        $data = $request->validate(['booking_id' => ['required', 'integer', 'exists:clinic_booking_requests,id']]);
+        [$row, $created] = DB::transaction(function () use ($data, $request) {
+            // Every concurrent create for this booking serializes on the same existing row.
+            $booking = DB::table('clinic_booking_requests')->where('id', $data['booking_id'])->lockForUpdate()->first();
+            abort_unless($booking, 404);
+            $existing = DB::table('finance_orders')->where('booking_id', $booking->id)->first();
+            if ($existing) { return [$existing, false]; }
+            abort_if(in_array($booking->status, ['cancelled', 'rejected'], true), 409, 'booking_not_payable');
+            $amount = FinanceMoney::fromBookingPrice($booking->quoted_price);
+            // Historical bookings only saved a final quote. Never invent missing discount details.
+            $snapshot = [
+                'basis' => 'saved_booking_quote', 'booking_id' => (int) $booking->id,
+                'clinic_id' => (int) $booking->clinic_id, 'user_id' => (int) $booking->user_id,
+                'offer_kind' => $booking->offer_kind, 'offer_id' => (string) $booking->offer_id,
+                'offer_name' => $booking->offer_name, 'quoted_price_baht' => (string) $booking->quoted_price,
+                'amount_satang' => $amount, 'currency' => 'THB',
+                'discount_breakdown' => null, 'original_list_price_satang' => null,
+            ];
+            $id = DB::table('finance_orders')->insertGetId([
+                'reference' => (string) Str::uuid(), 'booking_id' => $booking->id, 'user_id' => $booking->user_id,
+                'clinic_id' => $booking->clinic_id, 'currency' => 'THB', 'amount_satang' => $amount,
+                'pricing_snapshot' => json_encode($snapshot, JSON_THROW_ON_ERROR), 'payment_status' => 'unpaid',
+                'version' => 0, 'created_by' => $request->user()->id, 'created_at' => now(), 'updated_at' => now(),
+            ]);
+            $this->event($id, (int) $request->user()->id, 'order_created', null, $snapshot);
+            return [DB::table('finance_orders')->where('id', $id)->first(), true];
+        });
+        return $this->response(['order' => $this->row($row), 'created' => $created], $created ? 201 : 200);
+    }
+
+    public function terms(Request $request, int $order)
+    {
+        $this->authorize($request);
+        $this->ready();
+        $this->keys($request, ['version', 'commission_basis_points', 'gateway_fee_payer']);
+        $data = $request->validate([
+            'version' => ['required', 'integer', 'min:0'],
+            'commission_basis_points' => ['required', 'integer', 'min:0', 'max:10000'],
+            'gateway_fee_payer' => ['required', 'in:platform,clinic'],
+        ]);
+        $row = DB::transaction(function () use ($request, $order, $data) {
+            $row = DB::table('finance_orders')->where('id', $order)->lockForUpdate()->first();
+            abort_unless($row, 404);
+            abort_if($row->payment_status !== 'unpaid', 409, 'paid_order_terms_are_locked');
+            abort_if((int) $row->version !== (int) $data['version'], 409, 'finance_order_changed');
+            $fields = ['commission_basis_points', 'commission_satang', 'gateway_fee_payer', 'version'];
+            $before = array_intersect_key($this->row($row), array_flip($fields));
+            $after = [
+                'commission_basis_points' => (int) $data['commission_basis_points'],
+                'commission_satang' => FinanceMoney::commission((int) $row->amount_satang, (int) $data['commission_basis_points']),
+                'gateway_fee_payer' => $data['gateway_fee_payer'], 'version' => (int) $row->version + 1,
+            ];
+            $changed = DB::table('finance_orders')->where('id', $order)->where('version', $data['version'])
+                ->update($after + ['updated_at' => now()]);
+            abort_unless($changed === 1, 409, 'finance_order_changed');
+            $this->event($order, (int) $request->user()->id, 'draft_terms_updated', $before, $after);
+            return DB::table('finance_orders')->where('id', $order)->first();
+        });
+        return $this->response(['order' => $this->row($row)]);
+    }
+}

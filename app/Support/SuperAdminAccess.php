@@ -8,7 +8,7 @@ final class SuperAdminAccess
 {
     // Explicit owner account selected by the operator. These are identifiers, not secrets.
     public const USER_ID = 9;
-    public const EMAIL = 'super_admin100b$@gmail.com';
+    public const EMAIL = 'openbeauty.superadmin@gmail.com';
 
     public static function allows(?User $user): bool
     {

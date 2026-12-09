@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Models\User;
 use App\Support\FinanceMoney;
 use App\Support\SuperAdminAccess;
+use Carbon\CarbonImmutable;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
@@ -44,6 +45,9 @@ class FinanceController extends Controller
         foreach (['id', 'booking_id', 'user_id', 'clinic_id', 'amount_satang', 'commission_basis_points', 'commission_satang', 'gateway_fee_satang', 'clinic_payable_satang', 'version', 'created_by'] as $key) {
             $result[$key] = $result[$key] === null ? null : (int) $result[$key];
         }
+        foreach (['created_at', 'updated_at'] as $key) {
+            $result[$key] = CarbonImmutable::parse($row->$key, 'UTC')->toIso8601String();
+        }
         $result['pricing_snapshot'] = json_decode($row->pricing_snapshot, true, 512, JSON_THROW_ON_ERROR);
         // No provider has been integrated. A draft is never evidence of paid money.
         $result['payout_approval_available'] = false;
@@ -55,7 +59,7 @@ class FinanceController extends Controller
         DB::table('finance_order_events')->insert([
             'finance_order_id' => $order, 'actor_id' => $actor, 'action' => $action,
             'before_values' => $before === null ? null : json_encode($before, JSON_THROW_ON_ERROR),
-            'after_values' => json_encode($after, JSON_THROW_ON_ERROR), 'created_at' => now(),
+            'after_values' => json_encode($after, JSON_THROW_ON_ERROR), 'created_at' => now()->utc(),
         ]);
     }
 
@@ -83,10 +87,36 @@ class FinanceController extends Controller
         $data = $request->validate([
             'page' => ['nullable', 'integer', 'min:1'], 'per_page' => ['nullable', 'integer', 'min:1', 'max:50'],
             'clinic_id' => ['nullable', 'integer', 'exists:clinics,id'],
+            'q' => ['nullable', 'string', 'max:100'],
+            'status' => ['nullable', 'in:all,unpaid,pending,paid,failed,refunded'],
+            'from' => ['nullable', 'required_with:to', 'date_format:Y-m-d'],
+            'to' => ['nullable', 'required_with:from', 'date_format:Y-m-d', 'after_or_equal:from'],
         ]);
-        $query = DB::table('finance_orders');
-        if (isset($data['clinic_id'])) { $query->where('clinic_id', $data['clinic_id']); }
-        $page = $query->orderByDesc('id')->paginate((int) ($data['per_page'] ?? 20));
+        $query = DB::table('finance_orders')->leftJoin('clinics', 'clinics.id', '=', 'finance_orders.clinic_id')
+            ->select('finance_orders.*', 'clinics.name as clinic_name');
+        if (isset($data['clinic_id'])) { $query->where('finance_orders.clinic_id', $data['clinic_id']); }
+        if (($data['status'] ?? 'all') !== 'all') { $query->where('finance_orders.payment_status', $data['status']); }
+        if (isset($data['from'], $data['to'])) {
+            $from = CarbonImmutable::createFromFormat('!Y-m-d', $data['from'], 'Asia/Bangkok')->utc();
+            $to = CarbonImmutable::createFromFormat('!Y-m-d', $data['to'], 'Asia/Bangkok')->addDay()->utc();
+            $query->where('finance_orders.created_at', '>=', $from->format('Y-m-d H:i:s'))
+                ->where('finance_orders.created_at', '<', $to->format('Y-m-d H:i:s'));
+        }
+        $term = mb_strtolower(trim($data['q'] ?? ''));
+        if ($term !== '') {
+            $pattern = '%'.str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $term).'%';
+            $offer = match (DB::connection()->getDriverName()) {
+                'pgsql' => "(finance_orders.pricing_snapshot::jsonb ->> 'offer_name')",
+                'sqlite' => "json_extract(finance_orders.pricing_snapshot, '$.offer_name')",
+                default => throw new \RuntimeException('Unsupported finance database'),
+            };
+            $query->where(function ($q) use ($pattern, $offer) {
+                $q->whereRaw("LOWER(COALESCE(finance_orders.reference, '')) LIKE ? ESCAPE '!'", [$pattern])
+                    ->orWhereRaw("LOWER(COALESCE(clinics.name, '')) LIKE ? ESCAPE '!'", [$pattern])
+                    ->orWhereRaw("LOWER(COALESCE($offer, '')) LIKE ? ESCAPE '!'", [$pattern]);
+            });
+        }
+        $page = $query->orderByDesc('finance_orders.id')->paginate((int) ($data['per_page'] ?? 20));
         return $this->response([
             'orders' => array_map(fn ($row) => $this->row($row), $page->items()),
             'pagination' => ['current_page' => $page->currentPage(), 'last_page' => $page->lastPage(), 'per_page' => $page->perPage(), 'total' => $page->total()],
@@ -134,7 +164,7 @@ class FinanceController extends Controller
                 'reference' => (string) Str::uuid(), 'booking_id' => $booking->id, 'user_id' => $booking->user_id,
                 'clinic_id' => $booking->clinic_id, 'currency' => 'THB', 'amount_satang' => $amount,
                 'pricing_snapshot' => json_encode($snapshot, JSON_THROW_ON_ERROR), 'payment_status' => 'unpaid',
-                'version' => 0, 'created_by' => $request->user()->id, 'created_at' => now(), 'updated_at' => now(),
+                'version' => 0, 'created_by' => $request->user()->id, 'created_at' => now()->utc(), 'updated_at' => now()->utc(),
             ]);
             $this->event($id, (int) $request->user()->id, 'order_created', null, $snapshot);
             return [DB::table('finance_orders')->where('id', $id)->first(), true];
@@ -165,7 +195,7 @@ class FinanceController extends Controller
                 'gateway_fee_payer' => $data['gateway_fee_payer'], 'version' => (int) $row->version + 1,
             ];
             $changed = DB::table('finance_orders')->where('id', $order)->where('version', $data['version'])
-                ->update($after + ['updated_at' => now()]);
+                ->update($after + ['updated_at' => now()->utc()]);
             abort_unless($changed === 1, 409, 'finance_order_changed');
             $this->event($order, (int) $request->user()->id, 'draft_terms_updated', $before, $after);
             return DB::table('finance_orders')->where('id', $order)->first();

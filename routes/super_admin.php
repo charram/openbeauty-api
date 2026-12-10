@@ -21,3 +21,5 @@ Route::prefix('v1/super-admin')
         Route::get('clinics/{clinic}', [PlatformController::class, 'clinic']);
         Route::put('clinics/{clinic}/publication', [PlatformController::class, 'publication']);
     });
+
+require __DIR__.'/finance_workspace.php';

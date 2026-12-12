@@ -2,6 +2,10 @@
 use Illuminate\Support\Facades\Route;
 use App\Http\Controllers\Api\V1\BookingFlowController as Flow;
 Route::middleware(['auth:sanctum','throttle:120,1'])->group(function(){
+    Route::get('v1/admin/clinics/{clinic}/finance/payout-account',[\App\Http\Controllers\Api\V1\ClinicPayoutAccountController::class,'show'])->whereNumber('clinic');
+    Route::post('v1/admin/clinics/{clinic}/finance/payout-account',[\App\Http\Controllers\Api\V1\ClinicPayoutAccountController::class,'save'])->whereNumber('clinic')->middleware('throttle:10,1');
+    Route::get('v1/super-admin/clinics/{clinic}/finance/payout-account',[\App\Http\Controllers\Api\V1\ClinicPayoutAccountController::class,'ownerShow'])->whereNumber('clinic');
+    Route::get('v1/admin/clinics/{clinic}/finance/dashboard',[\App\Http\Controllers\Api\V1\ClinicFinanceDashboardController::class,'show'])->whereNumber('clinic');
     Route::get('v1/super-admin/booking-flow/receipt-issuer',[Flow::class,'issuerShow']);
     Route::post('v1/super-admin/booking-flow/receipt-issuer',[Flow::class,'issuer'])->middleware('throttle:10,1');
     foreach (['customer'=>'v1','clinic'=>'v1/admin/clinics/{clinic}','owner'=>'v1/super-admin'] as $role=>$prefix) {

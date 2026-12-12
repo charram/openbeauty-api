@@ -76,10 +76,9 @@ class FinanceWorkspace {
         $proof = $manual && $hasOrder ? $row->proof_status : null;
         $configuredTerms = $hasOrder && $row->commission_basis_points !== null && $row->commission_satang !== null
             && in_array($row->gateway_fee_payer,['platform','clinic'],true);
-        $manualConfigured = class_exists(\App\Http\Controllers\Api\V1\ManualTransferController::class) && config('finance_manual.enabled') === true
-            && trim((string) config('finance_manual.account_name')) !== ''
-            && preg_match('/^[0-9]{6,20}$/D',trim((string) config('finance_manual.account_number')));
-        $canSubmit = $manual && $manualConfigured && !$issue && $row->booking_status === 'confirmed' && $recorded === 'unpaid' && $configuredTerms;
+        $manualConfigured = class_exists(\App\Http\Controllers\Api\V1\ManualTransferController::class) && ManualTransferSupport::account()!==null;
+        $agreementAllowed = BookingFlow::acceptedForOrder((int)$row->booking_id,(int)($row->order_id??0),$snapshot);
+        $canSubmit = $agreementAllowed && $manual && $manualConfigured && !$issue && $row->booking_status === 'confirmed' && $recorded === 'unpaid' && ($configuredTerms || BookingFlow::enabled());
         $result = [
             'booking' => ['id'=>(int) $row->booking_id,'status'=>$row->booking_status,'appointment_date'=>$row->appointment_date,'appointment_time'=>$row->appointment_time],
             'clinic' => ['id'=>(int) $row->clinic_id,'name'=>$row->clinic_name],

@@ -209,3 +209,7 @@ Route::put('v1/admin/clinics/{clinic}/publication', [\App\Http\Controllers\Api\V
 require __DIR__.'/clinic_bookings.php';
 
 require __DIR__.'/super_admin.php';
+
+require __DIR__.'/booking_flow.php';
+
+require __DIR__.'/manual_transfers.php';

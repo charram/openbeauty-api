@@ -18,7 +18,29 @@ try{
  $app->make(\Illuminate\Contracts\Console\Kernel::class)->bootstrap();
  if(DB::getDefaultConnection()!=='booking_test'||config('database.connections.booking_test.database')!==':memory:'){throw new RuntimeException('isolation');}
  \Carbon\Carbon::setTestNow(\Carbon\Carbon::parse('2026-12-06 09:00','Asia/Bangkok'));\Carbon\CarbonImmutable::setTestNow(\Carbon\CarbonImmutable::parse('2026-12-06 09:00','Asia/Bangkok'));
- $routeCount=0;$protected=true;foreach($app['router']->getRoutes() as $route){if(str_contains($route->uri(),'/bookings')){$routeCount++;$protected=$protected&&in_array('auth:sanctum',$route->gatherMiddleware(),true);}}$check('All four booking routes require Sanctum',$routeCount===4&&$protected);
+ // Match the booking controller's exact HTTP methods and paths. Finance endpoints
+ // also contain /bookings, so a substring count cannot verify these four routes.
+ $expectedRoutes=[
+  'GET api/v1/bookings'=>ClinicBookingController::class.'@mine',
+  'POST api/v1/bookings'=>ClinicBookingController::class.'@store',
+  'GET api/v1/admin/clinics/{clinic}/bookings'=>ClinicBookingController::class.'@clinic',
+  'PATCH api/v1/admin/clinics/{clinic}/bookings/{booking}'=>ClinicBookingController::class.'@decide',
+ ];
+ $actualRoutes=[];$protected=true;$duplicates=false;
+ foreach($app['router']->getRoutes() as $route){
+  $action=$route->getActionName();
+  if(!str_starts_with($action,ClinicBookingController::class.'@'))continue;
+  $protected=$protected&&in_array('auth:sanctum',$route->gatherMiddleware(),true);
+  foreach($route->methods() as $method){
+   if($method==='HEAD')continue;
+   $key=$method.' '.$route->uri();
+   if(isset($actualRoutes[$key]))$duplicates=true;
+   $actualRoutes[$key]=$action;
+  }
+ }
+ ksort($expectedRoutes);ksort($actualRoutes);
+ $check('All four booking routes require Sanctum',!$duplicates&&$protected&&$actualRoutes===$expectedRoutes);
+
  Schema::create('users',function(Blueprint $t){$t->id();$t->string('name');$t->string('role');$t->string('phone')->nullable();});
  Schema::create('clinics',function(Blueprint $t){$t->id();$t->string('name');$t->boolean('is_active');$t->text('upload_content');$t->time('open_time')->nullable();$t->time('close_time')->nullable();});
  Schema::create('clinic_user',function(Blueprint $t){$t->id();$t->integer('user_id');$t->integer('clinic_id');$t->boolean('is_active');$t->timestamps();});

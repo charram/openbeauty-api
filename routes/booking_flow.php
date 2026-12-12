@@ -1,0 +1,15 @@
+<?php
+use Illuminate\Support\Facades\Route;
+use App\Http\Controllers\Api\V1\BookingFlowController as Flow;
+Route::middleware(['auth:sanctum','throttle:120,1'])->group(function(){
+    Route::post('v1/super-admin/booking-flow/receipt-issuer',[Flow::class,'issuer'])->middleware('throttle:10,1');
+    foreach (['customer'=>'v1','clinic'=>'v1/admin/clinics/{clinic}','owner'=>'v1/super-admin'] as $role=>$prefix) {
+        Route::get($prefix.'/booking-flow/events',[Flow::class,$role.'Events']);
+        Route::post($prefix.'/booking-flow/events/{event}/read',[Flow::class,$role.'Read'])->where('event','[a-zA-Z0-9_]+');
+        Route::get($prefix.'/booking-flow/{booking}',[Flow::class,match($role){'customer'=>'show','clinic'=>'clinicShow',default=>'ownerShow'}])->whereNumber('booking');
+        Route::post($prefix.'/booking-flow/{booking}/documents',[Flow::class,$role.'Documents'])->whereNumber('booking');
+    }
+    Route::post('v1/admin/clinics/{clinic}/booking-flow/{booking}/proposals',[Flow::class,'propose'])->whereNumber(['clinic','booking'])->middleware('throttle:20,1');
+    Route::post('v1/booking-flow/{booking}/respond',[Flow::class,'respond'])->whereNumber('booking')->middleware('throttle:20,1');
+    Route::post('v1/booking-flow/{booking}/cancel',[Flow::class,'cancel'])->whereNumber('booking')->middleware('throttle:20,1');
+});

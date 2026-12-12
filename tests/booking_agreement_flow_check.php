@@ -1,0 +1,109 @@
+<?php
+use App\Models\User;use App\Models\Clinic;
+use App\Http\Controllers\Api\V1\ClinicBookingController;
+use App\Http\Controllers\Api\V1\BookingFlowController;
+use Illuminate\Support\Facades\DB;use Illuminate\Support\Facades\Schema;
+use Illuminate\Database\Schema\Blueprint;use Illuminate\Http\Request;
+$report=['mode'=>'SQLite :memory: isolated agreement/payment/documents','checks'=>[],'failures'=>[],'production_data_changed'=>false];
+$check=function($name,$ok)use(&$report){$report['checks'][]=['check'=>$name,'pass'=>(bool)$ok];if(!$ok)$report['failures'][]=$name;};
+try {
+    if(!extension_loaded('pdo_sqlite'))throw new RuntimeException('pdo_sqlite required');
+    $root=dirname(__DIR__);
+    foreach(['APP_CONFIG_CACHE','APP_ROUTES_CACHE'] as $key){$path=sys_get_temp_dir().'/booking_flow_'.bin2hex(random_bytes(10)).'.php';putenv($key.'='.$path);$_ENV[$key]=$path;$_SERVER[$key]=$path;}
+    require $root.'/vendor/autoload.php';$app=require $root.'/bootstrap/app.php';
+    $app->afterBootstrapping(\Illuminate\Foundation\Bootstrap\LoadConfiguration::class,function($app){
+        $app['config']->set('database.default','flow_test');$app['config']->set('database.connections',['flow_test'=>['driver'=>'sqlite','database'=>':memory:','prefix'=>'','foreign_key_constraints'=>true]]);
+        $app['config']->set('cache.default','array');$app['config']->set('session.driver','array');$app['config']->set('queue.default','sync');$app['config']->set('logging.default','stderr');
+    });$app->make(\Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+    if(DB::getDefaultConnection()!=='flow_test'||config('database.connections.flow_test.database')!==':memory:')throw new RuntimeException('isolation');
+    \Carbon\Carbon::setTestNow(\Carbon\Carbon::parse('2026-12-12 09:00','Asia/Bangkok'));
+    \Carbon\CarbonImmutable::setTestNow(\Carbon\CarbonImmutable::parse('2026-12-12 09:00','Asia/Bangkok'));
+    Schema::create('users',function(Blueprint $t){$t->id();$t->string('name');$t->string('role');$t->string('email');$t->string('phone')->nullable();});
+    Schema::create('clinics',function(Blueprint $t){$t->id();$t->string('name');$t->boolean('is_active');$t->text('upload_content');$t->time('open_time')->nullable();$t->time('close_time')->nullable();});
+    Schema::create('clinic_user',function(Blueprint $t){$t->id();$t->integer('user_id');$t->integer('clinic_id');$t->boolean('is_active');$t->timestamps();});
+    foreach([[9,'super_admin',\App\Support\SuperAdminAccess::EMAIL],[10,'super_admin','foreign@example.test'],[501,'customer','a@example.test'],[502,'customer','b@example.test'],[601,'clinic_admin','c@example.test'],[602,'clinic_admin','d@example.test']] as [$id,$role,$email])DB::table('users')->insert(['id'=>$id,'name'=>'Synthetic '.$id,'role'=>$role,'email'=>$email]);
+    foreach([901,902] as $id)DB::table('clinics')->insert(['id'=>$id,'name'=>'Clinic '.$id,'is_active'=>true,'open_time'=>'09:00','close_time'=>'18:00','upload_content'=>json_encode(['services'=>[['id'=>'s'.$id,'name'=>'Service '.$id,'price'=>990,'duration'=>30]]])]);
+    DB::table('clinic_user')->insert([['user_id'=>601,'clinic_id'=>901,'is_active'=>true],['user_id'=>602,'clinic_id'=>902,'is_active'=>true]]);
+    foreach(['2026_12_06_000001_create_clinic_booking_requests_table.php','2026_12_09_210000_create_finance_order_foundation.php','2026_12_12_070000_create_booking_agreements_and_events.php'] as $m)(require $root.'/database/migrations/'.$m)->up();
+    $call=function($actor,$method,$args=[],$body=[])use($app){
+        $r=Request::create('/synthetic','POST',$body);$r->setUserResolver(fn()=>$actor?User::find($actor):null);
+        try{$controller=in_array($method,['store','decide'],true)?app(ClinicBookingController::class):app(BookingFlowController::class);
+            $result=$controller->$method($r,...$args);return [$result->getStatusCode(),$result->getData(true)];
+        }catch(\Illuminate\Validation\ValidationException $e){return [422,['errors'=>$e->errors()]];}
+        catch(\Symfony\Component\HttpKernel\Exception\HttpExceptionInterface $e){return [$e->getStatusCode(),['message'=>$e->getMessage()]];}
+    };
+    $routes=0;$auth=true;foreach($app['router']->getRoutes() as $route){if(str_contains($route->uri(),'booking-flow')){$routes++;$auth=$auth&&in_array('auth:sanctum',$route->gatherMiddleware(),true);}}
+    $check('All workflow endpoints require Sanctum',$routes>=15&&$auth);
+    $body=['clinic_id'=>901,'offer_kind'=>'services','offer_id'=>'s901','request_key'=>'flow-one','appointment_date'=>'2026-12-13','appointment_time'=>'11:00'];
+    [$code,$response]=$call(501,'store',[],$body);$booking=$response['data']['id']??0;
+    $check('Initial booking stores request and atomic notification',$code===201&&DB::table('booking_flow_events')->where('kind','booking_requested')->count()===1&&DB::table('booking_flow_requests')->count()===1);
+    $call(501,'store',[],$body);$check('Retry does not duplicate booking notification',DB::table('clinic_booking_requests')->count()===1&&DB::table('booking_flow_events')->count()===1);
+    [$code]=$call(601,'decide',[Clinic::find(901),$booking],['status'=>'confirmed','version'=>0]);$check('Old confirm endpoint cannot bypass customer agreement',$code===409);
+    [$code]=$call(502,'show',[$booking]);$check('Other customer cannot read agreement',$code===404);
+    [$code]=$call(602,'clinicShow',[901,$booking]);$check('Foreign clinic cannot read agreement',$code===403);
+    [$code]=$call(10,'ownerShow',[$booking]);$check('Foreign SuperAdmin cannot read agreement',$code===403);
+    $proposal=['booking_version'=>0,'agreement_revision'=>0,'details'=>'Saved treatment details','sessions'=>1,'location'=>'Clinic location supplied by clinic','total'=>'990.00','appointment_date'=>'2026-12-13','appointment_time'=>'11:00','duration_minutes'=>30,'expires_at'=>'2026-12-12T18:00:00+07:00','reschedule_terms'=>'Contact clinic first','cancellation_terms'=>'Before confirmation','refund_terms'=>'Review according to agreement','additional_cost_terms'=>'No additional cost without consent'];
+    [$code]=$call(501,'propose',[901,$booking],$proposal);$check('Customer cannot impersonate clinic proposal',$code===403);
+    [$code]=$call(601,'propose',[901,$booking],$proposal+['payment_status'=>'paid']);$check('Proposal cannot inject paid state',$code===422);
+    [$code,$result]=$call(601,'propose',[901,$booking],$proposal);$agreement=$result['data']['agreement']??[];
+    $check('Clinic proposal waits for explicit customer acceptance',$code===201&&($agreement['status']??null)==='awaiting_customer'&&DB::table('finance_orders')->count()===0);
+    $decision=['revision'=>$agreement['revision']??0,'terms_hash'=>$agreement['terms_hash']??'','decision'=>'accept'];
+    [$code]=$call(502,'respond',[$booking],$decision);$check('Foreign customer cannot accept quote',$code===404);
+    [$code]=$call(501,'respond',[$booking],$decision+['total'=>1]);$check('Customer cannot alter price while accepting',$code===422);
+    [$code,$result]=$call(501,'respond',[$booking],$decision);$order=$result['data']['payment']['order']??[];
+    $check('Acceptance atomically confirms and creates saved-price unpaid order',$code===200&&($result['data']['booking']['status']??null)==='confirmed'&&($result['data']['payment']['payment']['status']??null)==='unpaid'&&DB::table('finance_orders')->count()===1&&DB::table('finance_orders')->value('amount_satang')==99000);
+    $call(501,'respond',[$booking],$decision);$check('Repeated acceptance creates one order and one event',DB::table('finance_orders')->count()===1&&DB::table('booking_flow_events')->where('kind','terms_accepted')->count()===1);
+    $check('No fabricated commission or receipt',DB::table('finance_orders')->value('commission_satang')===null&&DB::table('finance_payment_receipts')->count()===0);
+    [$code,$docs]=$call(501,'customerDocuments',[$booking]);$check('Unpaid booking has voucher but no receipt',$code===200&&$docs['data']['voucher']!==null&&$docs['data']['receipt']===null&&$docs['data']['voucher']['bank_credit_verified']===false);
+    // An updated price requires a new customer decision and cannot charge against the old agreement.
+    $current=DB::table('clinic_booking_requests')->where('id',$booking)->first();
+    [$code,$next]=$call(601,'propose',[901,$booking],array_replace($proposal,['booking_version'=>$current->version,'agreement_revision'=>1,'total'=>'1200.00']));
+    $check('Price change supersedes agreement and returns to awaiting customer',$code===201&&$next['data']['agreement']['revision']===2&&$next['data']['agreement']['status']==='awaiting_customer');
+    [$code]=$call(501,'respond',[$booking],$decision);$check('Stale accepted version is rejected',$code===409);
+    $newDecision=['revision'=>2,'terms_hash'=>$next['data']['agreement']['terms_hash'],'decision'=>'accept'];
+    [$code,$accepted]=$call(501,'respond',[$booking],$newDecision);
+    $check('Re-agreement updates same order using new saved quote',$code===200&&DB::table('finance_orders')->count()===1&&DB::table('finance_orders')->value('amount_satang')==120000);
+    // Competing customer cannot reserve the same confirmed slot.
+    [$code,$other]=$call(502,'store',[],array_replace($body,['request_key'=>'flow-other']));$second=$other['data']['id'];
+    [$code,$otherOffer]=$call(601,'propose',[901,$second],$proposal);
+    [$code]=$call(502,'respond',[$second],['revision'=>1,'terms_hash'=>$otherOffer['data']['agreement']['terms_hash'],'decision'=>'accept']);
+    $check('Slot overlap is checked at final agreement',$code===409&&DB::table('clinic_booking_requests')->where('id',$second)->value('status')==='pending');
+    [$code,$events]=$call(601,'clinicEvents',[901]);$event=$events['data']['events'][0]['event_key']??'';
+    $check('Clinic notification includes actual booking and quote',$code===200&&count($events['data']['events'])>0&&$events['data']['push_delivered']===false);
+    [$code]=$call(601,'clinicRead',[901,$event]);$check('Read marker persists without changing payment',$code===200&&DB::table('booking_flow_reads')->count()===1&&DB::table('finance_orders')->value('payment_status')==='unpaid');
+    [$code]=$call(602,'clinicRead',[902,$event]);$check('Foreign clinic cannot mark another clinic event read',$code===404);
+    DB::table('clinic_user')->where('user_id',601)->update(['is_active'=>false]);[$code]=$call(601,'clinicEvents',[901]);$check('Revoked clinic membership loses inbox access',$code===403);DB::table('clinic_user')->where('user_id',601)->update(['is_active'=>true]);
+    // A bare paid flag never issues a receipt.
+    DB::table('finance_orders')->update(['payment_status'=>'paid']);[$code,$docs]=$call(501,'customerDocuments',[$booking]);
+    $check('Raw paid flag without verified bank credit cannot issue receipt',$code===200&&$docs['data']['receipt']===null);
+    DB::table('finance_orders')->update(['payment_status'=>'unpaid']);
+    (require $root.'/database/migrations/2026_12_10_080000_create_finance_transfer_evidence.php')->up();
+    config(['app.key'=>'base64:'.base64_encode(random_bytes(32))]);
+    $manual=function($actor,$method,$args=[],$body=[]){
+        $r=Request::create('/synthetic','POST',$body);$r->setUserResolver(fn()=>User::find($actor));
+        try{$result=app(\App\Http\Controllers\Api\V1\ManualTransferController::class)->$method($r,...$args);return [$result->getStatusCode(),$result->getData(true)];}
+        catch(\Illuminate\Validation\ValidationException $e){return [422,['errors'=>$e->errors()]];}
+        catch(\Symfony\Component\HttpKernel\Exception\HttpExceptionInterface $e){return [$e->getStatusCode(),['message'=>$e->getMessage()]];}
+    };
+    [$code]=$manual(501,'instructions');$check('Unconfigured company account prevents collecting payment',$code===503);
+    [$code]=$call(9,'issuer',[],['version'=>0,'legal_name'=>'Synthetic issuer','address'=>'Synthetic address','manual_payment_enabled'=>true,'bank_account_name'=>'Synthetic Company','bank_account_number'=>'1234567890']);$check('Only designated owner configures real receipt issuer and receiving account',$code===200);
+    [$code,$public]=$call(501,'show',[$booking]);$check('Customer cannot read private bank configuration from agreement',$code===200&&!isset($public['data']['documents']['issuer_profile'])&&$public['data']['payment']['actions']['manual_evidence_submission_available']===true);
+    $oid=DB::table('finance_orders')->value('id');$version=DB::table('finance_orders')->value('version');
+    $upload=['version'=>$version,'image_base64'=>'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGO8c+cOAwMDEwMDAwMDAwAfGgKYD0CQvAAAAABJRU5ErkJggg=='];
+    [$code]=$manual(502,'submit',[$oid],$upload);$check('Foreign customer cannot attach evidence',$code===404);
+    [$code,$proof]=$manual(501,'submit',[$oid],$upload);$proofId=$proof['data']['evidence']['id']??0;
+    $check('Agreed price accepts evidence without inventing commission and remains pending',$code===201&&DB::table('finance_orders')->value('payment_status')==='pending'&&DB::table('finance_orders')->value('commission_satang')===null&&DB::table('finance_payment_receipts')->count()===0);
+    [$code,$pending]=$call(601,'clinicShow',[901,$booking]);$check('Clinic sees pending review before bank verification',$code===200&&$pending['data']['payment']['payment']['status']==='pending');
+    $approve=['decision'=>'approve','version'=>0,'order_version'=>DB::table('finance_orders')->value('version'),'note'=>'Synthetic bank statement verification','amount_satang'=>120000,'bank_reference'=>'SYNTHETIC1200','credited_at'=>'2026-12-12T08:30:00+07:00','account_last4'=>'7890','bank_credit_checked'=>'I_VERIFIED_BANK_CREDIT'];
+    [$code]=$manual(601,'decide',[$proofId],$approve);$check('Clinic cannot verify company bank credit',$code===403);
+    [$code]=$manual(9,'decide',[$proofId],array_replace($approve,['amount_satang'=>1]));$check('Wrong bank credit amount cannot issue receipt',$code===422&&DB::table('finance_payment_receipts')->count()===0);
+    [$code,$verified]=$manual(9,'decide',[$proofId],$approve);$check('Verified exact bank credit automatically issues one receipt',$code===200&&$verified['data']['receipt_number']!==null&&$verified['data']['receipt_pending']===false&&DB::table('finance_payment_receipts')->count()===1);
+    [$code,$paid]=$call(601,'clinicShow',[901,$booking]);$check('Clinic sees verified paid status and matching amount',$code===200&&$paid['data']['payment']['payment']['status']==='paid_verified'&&$paid['data']['payment']['company_receipt']['amount_satang']===120000);
+    [$code,$docs]=$call(501,'customerDocuments',[$booking]);$number=$docs['data']['receipt']['number']??null;
+    $call(501,'customerDocuments',[$booking]);$check('Verified receipt has unique immutable order snapshot',$number!==null&&DB::table('finance_payment_receipts')->count()===1&&$docs['data']['receipt']['amount_satang']===120000&&$docs['data']['tax_invoice_issued']===false&&!isset($docs['data']['receipt']['issuer']['bank_account_number']));
+    $call(9,'issuer',[],['version'=>1,'legal_name'=>'Updated issuer','address'=>'Updated address']);[$code,$docs]=$call(501,'customerDocuments',[$booking]);
+    $check('Issuer changes never rewrite issued receipt',$docs['data']['receipt']['issuer']['legal_name']==='Synthetic issuer'&&$docs['data']['receipt']['number']===$number);
+    [$code]=$call(501,'issuer',[],['version'=>2,'legal_name'=>'Impersonation','address'=>'x']);$check('Customer cannot change receipt issuer',$code===403);
+    $report['result']=$report['failures']?'FAIL':'PASS';DB::disconnect('flow_test');
+}catch(Throwable $e){$report['result']='TEST_STOPPED';$report['error_class']=get_class($e);$report['message']=$e->getMessage();}
+echo json_encode($report,JSON_PRETTY_PRINT|JSON_UNESCAPED_UNICODE).PHP_EOL;exit(($report['result']??'')==='PASS'?0:1);

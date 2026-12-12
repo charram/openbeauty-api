@@ -149,6 +149,7 @@ class FinanceController extends Controller
             abort_unless($booking, 404);
             $existing = DB::table('finance_orders')->where('booking_id', $booking->id)->first();
             if ($existing) { return [$existing, false]; }
+            if(\App\Support\BookingFlow::enabled()){abort(409,'customer_agreement_required');}
             abort_if(in_array($booking->status, ['cancelled', 'rejected'], true), 409, 'booking_not_payable');
             $amount = FinanceMoney::fromBookingPrice($booking->quoted_price);
             // Historical bookings only saved a final quote. Never invent missing discount details.

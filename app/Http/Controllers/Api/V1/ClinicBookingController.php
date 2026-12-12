@@ -2,6 +2,7 @@
 namespace App\Http\Controllers\Api\V1;
 use App\Http\Controllers\Controller;
 use App\Models\Clinic;
+use App\Support\BookingFlow;
 use App\Support\ClinicPresentation;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\Request;
@@ -70,12 +71,15 @@ class ClinicBookingController extends Controller {
    $same=DB::table('clinic_booking_requests')->where('user_id',$r->user()->id)->where('clinic_id',$clinic->id)->where('offer_kind',$data['offer_kind'])->where('offer_id',$data['offer_id'])->where('appointment_date',$data['appointment_date'])->where('appointment_time',$data['appointment_time'].':00')->first();
    if($same){return $same;}
    $id=DB::table('clinic_booking_requests')->insertGetId(['user_id'=>$r->user()->id,'clinic_id'=>$clinic->id,'request_key'=>$data['request_key'],'offer_kind'=>$data['offer_kind'],'offer_id'=>$offer['id'],'offer_name'=>$offer['name'],'quoted_price'=>$offer['price'],'duration_minutes'=>$duration,'appointment_date'=>$data['appointment_date'],'appointment_time'=>$data['appointment_time'].':00','note'=>$data['note']??null,'status'=>'pending','version'=>0,'created_at'=>now(),'updated_at'=>now()]);
-   return DB::table('clinic_booking_requests')->where('id',$id)->first();
+   $saved=DB::table('clinic_booking_requests')->where('id',$id)->first();
+   BookingFlow::requested($saved,(int)$r->user()->id,$offer);
+   return $saved;
   });
   return response()->json(['success'=>true,'data'=>$row],201);
  }
  public function decide(Request $r,Clinic $clinic,int $booking){
   $this->clinicAccess($r,$clinic);
+  if(BookingFlow::enabled()){BookingFlow::user($r,'clinic',(int)$clinic->id);abort_if($r->input('status')==='confirmed',409,'customer_agreement_required');}
   $data=$r->validate(['status'=>['required','in:confirmed,rejected'],'version'=>['required','integer','min:0'],'decision_note'=>['nullable','string','max:2000']]);
   $row=DB::transaction(function()use($r,$clinic,$booking,$data){
    $locked=Clinic::whereKey($clinic->id)->lockForUpdate()->firstOrFail();$this->clinicAccess($r,$locked);
@@ -94,7 +98,9 @@ class ClinicBookingController extends Controller {
     }
    }
    DB::table('clinic_booking_requests')->where('id',$row->id)->update(['status'=>$data['status'],'duration_minutes'=>$duration??$row->duration_minutes,'version'=>$row->version+1,'decision_note'=>$data['decision_note']??null,'decided_by'=>$r->user()->id,'decided_at'=>now(),'updated_at'=>now()]);
-   return DB::table('clinic_booking_requests')->where('id',$row->id)->first();
+   $saved=DB::table('clinic_booking_requests')->where('id',$row->id)->first();
+   if(BookingFlow::enabled()&&$data['status']==='rejected'){BookingFlow::event($saved,(int)$r->user()->id,'booking_rejected','reject_'.$row->id.'_'.$saved->version,['reason'=>$data['decision_note']??null]);}
+   return $saved;
   });
   return response()->json(['success'=>true,'data'=>$row]);
  }

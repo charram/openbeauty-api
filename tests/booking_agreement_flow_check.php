@@ -88,6 +88,11 @@ try {
     [$code]=$manual(501,'instructions');$check('Unconfigured company account prevents collecting payment',$code===503);
     [$code]=$call(9,'issuer',[],['version'=>0,'legal_name'=>'Synthetic issuer','address'=>'Synthetic address','manual_payment_enabled'=>true,'bank_account_name'=>'Synthetic Company','bank_account_number'=>'1234567890']);$check('Only designated owner configures real receipt issuer and receiving account',$code===200);
     [$code,$public]=$call(501,'show',[$booking]);$check('Customer cannot read private bank configuration from agreement',$code===200&&!isset($public['data']['documents']['issuer_profile'])&&$public['data']['payment']['actions']['manual_evidence_submission_available']===true);
+    foreach([null,501,601,10] as $outsider){[$code]=$call($outsider,'issuerShow');$check('Shared finance profile denies non-owner access',$code===($outsider===null?401:403));}
+    [$code,$central]=$call(9,'issuerShow');
+    [$code2,$instructions]=$manual(501,'instructions');
+    $check('Company tab and customer payment use the same saved account',$code===200&&$code2===200&&$central['data']['profile']['bank_account_number']===$instructions['data']['recipient']['account_number']&&$central['data']['manual_transfer_enabled']===true&&$central['data']['bank_api_connected']===false);
+    $check('Reading shared account does not change payment',DB::table('finance_orders')->value('payment_status')==='unpaid');
     $oid=DB::table('finance_orders')->value('id');$version=DB::table('finance_orders')->value('version');
     $upload=['version'=>$version,'image_base64'=>'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGO8c+cOAwMDEwMDAwMDAwAfGgKYD0CQvAAAAABJRU5ErkJggg=='];
     [$code]=$manual(502,'submit',[$oid],$upload);$check('Foreign customer cannot attach evidence',$code===404);
@@ -103,6 +108,9 @@ try {
     $call(501,'customerDocuments',[$booking]);$check('Verified receipt has unique immutable order snapshot',$number!==null&&DB::table('finance_payment_receipts')->count()===1&&$docs['data']['receipt']['amount_satang']===120000&&$docs['data']['tax_invoice_issued']===false&&!isset($docs['data']['receipt']['issuer']['bank_account_number']));
     $call(9,'issuer',[],['version'=>1,'legal_name'=>'Updated issuer','address'=>'Updated address']);[$code,$docs]=$call(501,'customerDocuments',[$booking]);
     $check('Issuer changes never rewrite issued receipt',$docs['data']['receipt']['issuer']['legal_name']==='Synthetic issuer'&&$docs['data']['receipt']['number']===$number);
+    [$code,$central]=$call(9,'issuerShow');
+    $check('Company profile shows latest version while issued receipt stays immutable',$code===200&&$central['data']['issuer_version']===2&&$central['data']['profile']['legal_name']==='Updated issuer'&&$docs['data']['receipt']['issuer']['legal_name']==='Synthetic issuer');
+    [$code]=$manual(501,'instructions');$check('Disabling central bank profile stops new transfers consistently',$code===503&&$central['data']['manual_transfer_enabled']===false);
     [$code]=$call(501,'issuer',[],['version'=>2,'legal_name'=>'Impersonation','address'=>'x']);$check('Customer cannot change receipt issuer',$code===403);
     $report['result']=$report['failures']?'FAIL':'PASS';DB::disconnect('flow_test');
 }catch(Throwable $e){$report['result']='TEST_STOPPED';$report['error_class']=get_class($e);$report['message']=$e->getMessage();}

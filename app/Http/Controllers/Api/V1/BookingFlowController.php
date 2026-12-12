@@ -189,6 +189,15 @@ final class BookingFlowController extends Controller {
     public function customerRead(Request $r,string $event){return $this->read($r,'customer',$event);}
     public function clinicRead(Request $r,int $clinic,string $event){return $this->read($r,'clinic',$event,$clinic);}
     public function ownerRead(Request $r,string $event){return $this->read($r,'owner',$event);}
+    public function issuerShow(Request $r) {
+        BookingFlow::user($r,'owner');$this->ready();$this->keys($r,[]);
+        $issuer=BookingDocuments::issuer();
+        $profile=$issuer?json_decode($issuer->profile,true,512,JSON_THROW_ON_ERROR):null;
+        return $this->json(['flow_version'=>1,'issuer_version'=>(int)($issuer->version??0),
+            'configured'=>$issuer!==null,'profile'=>$profile,
+            'manual_transfer_enabled'=>\App\Support\ManualTransferSupport::account()!==null,
+            'bank_api_connected'=>false,'payout_connected'=>false]);
+    }
     public function issuer(Request $r) {
         $actor=BookingFlow::user($r,'owner');$this->ready();
         $this->keys($r,['version','legal_name','address','tax_id','phone','email','manual_payment_enabled','bank_account_name','bank_account_number']);

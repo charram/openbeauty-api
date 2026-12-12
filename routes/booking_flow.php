@@ -2,6 +2,7 @@
 use Illuminate\Support\Facades\Route;
 use App\Http\Controllers\Api\V1\BookingFlowController as Flow;
 Route::middleware(['auth:sanctum','throttle:120,1'])->group(function(){
+    Route::get('v1/super-admin/booking-flow/receipt-issuer',[Flow::class,'issuerShow']);
     Route::post('v1/super-admin/booking-flow/receipt-issuer',[Flow::class,'issuer'])->middleware('throttle:10,1');
     foreach (['customer'=>'v1','clinic'=>'v1/admin/clinics/{clinic}','owner'=>'v1/super-admin'] as $role=>$prefix) {
         Route::get($prefix.'/booking-flow/events',[Flow::class,$role.'Events']);

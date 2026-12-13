@@ -2,6 +2,12 @@
 use Illuminate\Support\Facades\Route;
 use App\Http\Controllers\Api\V1\BookingFlowController as Flow;
 Route::middleware(['auth:sanctum','throttle:120,1'])->group(function(){
+    Route::get('v1/super-admin/finance/orders/{order}/manual-payout',[\App\Http\Controllers\Api\V1\ManualClinicPayoutController::class,'ownerShow'])->whereNumber('order');
+    Route::post('v1/super-admin/finance/orders/{order}/manual-payout',[\App\Http\Controllers\Api\V1\ManualClinicPayoutController::class,'store'])->whereNumber('order')->middleware('throttle:5,1');
+    Route::get('v1/super-admin/finance/manual-payouts/{payout}/image',[\App\Http\Controllers\Api\V1\ManualClinicPayoutController::class,'ownerImage'])->whereNumber('payout');
+    Route::get('v1/admin/clinics/{clinic}/finance/manual-payouts',[\App\Http\Controllers\Api\V1\ManualClinicPayoutController::class,'clinicIndex'])->whereNumber('clinic');
+    Route::get('v1/admin/clinics/{clinic}/finance/manual-payouts/{payout}/image',[\App\Http\Controllers\Api\V1\ManualClinicPayoutController::class,'clinicImage'])->whereNumber(['clinic','payout']);
+    Route::post('v1/admin/clinics/{clinic}/finance/manual-payouts/{payout}/confirm',[\App\Http\Controllers\Api\V1\ManualClinicPayoutController::class,'confirm'])->whereNumber(['clinic','payout'])->middleware('throttle:5,1');
     Route::get('v1/admin/clinics/{clinic}/finance/payout-account',[\App\Http\Controllers\Api\V1\ClinicPayoutAccountController::class,'show'])->whereNumber('clinic');
     Route::post('v1/admin/clinics/{clinic}/finance/payout-account',[\App\Http\Controllers\Api\V1\ClinicPayoutAccountController::class,'save'])->whereNumber('clinic')->middleware('throttle:10,1');
     Route::get('v1/super-admin/clinics/{clinic}/finance/payout-account',[\App\Http\Controllers\Api\V1\ClinicPayoutAccountController::class,'ownerShow'])->whereNumber('clinic');

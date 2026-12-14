@@ -53,6 +53,18 @@ final class BookingFlow {
             'appointment_date'=>$booking->appointment_date,'appointment_time'=>$booking->appointment_time,
             'booking_status'=>$booking->status,'quoted_amount_satang'=>self::satang($booking->quoted_price,'quote'),
         ] + $extra;
+        $fee=FixedBookingFee::fromTerms($extra['terms']??null);
+        if(!$fee){
+            $o=DB::table('finance_orders')->where('booking_id',$booking->id)->first();
+            if($o)$fee=FixedBookingFee::fromSnapshot(json_decode($o->pricing_snapshot,true));
+        }
+        if(!$fee){
+            $last=self::latest((int)$booking->id);
+            if($last)$fee=FixedBookingFee::fromTerms(json_decode($last->terms,true));
+        }
+        if(!$fee&&!self::latest((int)$booking->id)&&config('booking_fee.enabled',false))
+            $fee=FixedBookingFee::quote(self::satang($booking->quoted_price,'quote'))+['estimate'=>true];
+        if($fee)$details['clinic_fee']=$fee;
         DB::table('booking_flow_events')->insertOrIgnore([
             'booking_id'=>$booking->id,'event_key'=>$key,'kind'=>$kind,'actor_id'=>$actor,
             'details'=>json_encode($details,JSON_THROW_ON_ERROR),'created_at'=>now()->utc(),
@@ -120,12 +132,17 @@ final class BookingFlow {
             'original_list_price_satang'=>$terms['original_satang'],'discount_breakdown'=>$terms['discount_satang']===null?null:[['amount_satang'=>$terms['discount_satang']]],
             'agreement_terms'=>$terms,
         ];
+        $fixedFee=FixedBookingFee::fromTerms($terms);
         if ($existing) {
             abort_unless((int)$existing->user_id===(int)$booking->user_id&&(int)$existing->clinic_id===(int)$booking->clinic_id,409,'finance_order_identity_mismatch');
             abort_unless($existing->payment_status==='unpaid',409,'payment_requires_manual_review');
             $fields=['amount_satang'=>$terms['total_satang'],'pricing_snapshot'=>json_encode($snapshot,JSON_THROW_ON_ERROR),
                 'version'=>(int)$existing->version+1,'updated_at'=>now()->utc()];
-            if ($existing->commission_basis_points!==null) {
+            if($fixedFee) {
+                $fields['commission_basis_points']=null;
+                $fields['commission_satang']=$fixedFee['fee_satang'];
+                $fields['clinic_payable_satang']=$fixedFee['net_satang'];
+            } elseif ($existing->commission_basis_points!==null) {
                 $fields['commission_satang']=FinanceMoney::commission($terms['total_satang'],(int)$existing->commission_basis_points);
             }
             DB::table('finance_orders')->where('id',$existing->id)->update($fields);
@@ -134,6 +151,7 @@ final class BookingFlow {
             $id=DB::table('finance_orders')->insertGetId([
                 'reference'=>(string)Str::uuid(),'booking_id'=>$booking->id,'user_id'=>$booking->user_id,'clinic_id'=>$booking->clinic_id,
                 'currency'=>'THB','amount_satang'=>$terms['total_satang'],'pricing_snapshot'=>json_encode($snapshot,JSON_THROW_ON_ERROR),
+                'commission_satang'=>$fixedFee['fee_satang']??null,'clinic_payable_satang'=>$fixedFee['net_satang']??null,
                 'payment_status'=>'unpaid','version'=>0,'created_by'=>$actor,'created_at'=>now()->utc(),'updated_at'=>now()->utc(),
             ]);$action='order_created';
         }

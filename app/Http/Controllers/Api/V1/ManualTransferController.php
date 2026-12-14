@@ -44,6 +44,9 @@ class ManualTransferController extends Controller {
         return (int) $u->id;
     }
     private function event(int $order, int $actor, string $action, array $data): void {
+        $o=DB::table('finance_orders')->find($order);
+        $fee=$o?\App\Support\FixedBookingFee::fromSnapshot(json_decode($o->pricing_snapshot,true)):null;
+        if($fee)$data['clinic_fee']=$fee;
         DB::table('finance_order_events')->insert(['finance_order_id' => $order, 'actor_id' => $actor,
             'action' => $action, 'before_values' => null, 'after_values' => json_encode($data, JSON_THROW_ON_ERROR), 'created_at' => now()->utc()]);
     }

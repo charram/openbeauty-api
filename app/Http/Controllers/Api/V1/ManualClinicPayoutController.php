@@ -23,7 +23,9 @@ final class ManualClinicPayoutController extends Controller {
     }
     private function record(object $p):array {
         $d=json_decode(Crypt::decryptString($p->encrypted_destination),true,512,JSON_THROW_ON_ERROR);
-        return ['id'=>(int)$p->id,'order_id'=>(int)$p->finance_order_id,'clinic_id'=>(int)$p->clinic_id,'version'=>(int)$p->version,
+        $order=DB::table('finance_orders')->find($p->finance_order_id);
+        $fee=$order?\App\Support\FixedBookingFee::fromSnapshot(json_decode($order->pricing_snapshot,true)):null;
+        return ['clinic_fee'=>$fee,'id'=>(int)$p->id,'order_id'=>(int)$p->finance_order_id,'clinic_id'=>(int)$p->clinic_id,'version'=>(int)$p->version,
             'gross_satang'=>(int)$p->gross_satang,'amount_satang'=>(int)$p->amount_satang,'deduction_satang'=>(int)$p->deduction_satang,
             'deduction_note'=>$p->deduction_note,'status'=>$p->status,'bank_reference'=>$p->bank_reference,
             'transferred_at'=>CarbonImmutable::parse($p->transferred_at,'UTC')->toIso8601String(),
@@ -38,7 +40,7 @@ final class ManualClinicPayoutController extends Controller {
         return $this->json(['contract_version'=>1,'order_id'=>$order,'clinic_id'=>$record['clinic']['id'],
             'order_version'=>$record['order']['version'],'reference'=>$record['order']['reference'],
             'eligible'=>$record['payment']['verified']===true&&$record['booking']['status']==='confirmed'&&$bank['configured']&&!$p,
-            'verified_received_satang'=>$record['company_receipt']['amount_satang'],'bank'=>$bank,
+            'clinic_fee'=>$record['clinic_fee']??null,'verified_received_satang'=>$record['company_receipt']['amount_satang'],'bank'=>$bank,
             'payout'=>$p?$this->record($p):null,'bank_transfer_initiated'=>false]);
     }
     public function store(Request $r,int $order){
@@ -64,6 +66,12 @@ final class ManualClinicPayoutController extends Controller {
             abort_unless((int)$o->version===(int)$d['order_version'],409,'order_changed');
             abort_if(DB::table('finance_manual_clinic_payouts')->where('finance_order_id',$order)->exists(),409,'payout_already_recorded_do_not_transfer_again');
             $account=ClinicPayoutAccounts::latest((int)$o->clinic_id);abort_unless($account&&(int)$account->version===(int)$d['account_version'],409,'clinic_bank_changed');
+            $fee=\App\Support\FixedBookingFee::fromSnapshot(json_decode($o->pricing_snapshot,true));
+            if($fee){
+                abort_unless($amount===$fee['net_satang'],422,'fixed_fee_net_amount_mismatch');
+                abort_unless($o->commission_basis_points===null&&(int)$o->commission_satang===$fee['fee_satang']
+                    &&(int)$o->clinic_payable_satang===$fee['net_satang'],409,'fixed_fee_order_integrity_error');
+            }
             $gross=$current['company_receipt']['amount_satang'];abort_unless($amount<=$gross,422,'payout_exceeds_verified_receipt');
             abort_unless($at->gte(CarbonImmutable::parse($current['company_receipt']['credited_at'])),422,'payout_before_company_credit');
             if($o->clinic_payable_satang!==null)abort_unless($amount===(int)$o->clinic_payable_satang,422,'saved_net_payable_mismatch');

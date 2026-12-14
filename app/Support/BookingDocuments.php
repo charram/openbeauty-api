@@ -52,7 +52,7 @@ final class BookingDocuments {
                 }
                 $receipt=json_decode($stored->snapshot,true,512,JSON_THROW_ON_ERROR);
             }
-            return ['flow_version'=>1,'voucher'=>$voucher,'receipt'=>$receipt,'availability'=>$flags,
+            return ['clinic_fee'=>$role==='customer'?null:($finance['clinic_fee']??null),'flow_version'=>1,'voucher'=>$voucher,'receipt'=>$receipt,'availability'=>$flags,
                 'money_changed'=>false,'tax_invoice_issued'=>false];
         });
     }

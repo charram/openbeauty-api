@@ -74,6 +74,7 @@ class FinanceWorkspace {
         if ($manual && $hasOrder && $row->receipt_id !== null && !$verified) { $issue ??= 'receipt_order_mismatch'; }
         $status = $issue ? 'needs_review' : ($verified ? 'paid_verified' : ($recorded ?? ($quote === 0 ? 'not_required' : 'not_created')));
         $proof = $manual && $hasOrder ? $row->proof_status : null;
+        $fixedFee=FixedBookingFee::fromSnapshot(is_array($snapshot)?$snapshot:null);
         $configuredTerms = $hasOrder && $row->commission_basis_points !== null && $row->commission_satang !== null
             && in_array($row->gateway_fee_payer,['platform','clinic'],true);
         $manualConfigured = class_exists(\App\Http\Controllers\Api\V1\ManualTransferController::class) && ManualTransferSupport::account()!==null;
@@ -100,12 +101,13 @@ class FinanceWorkspace {
             'actions' => ['qr_payment_available'=>false,'manual_evidence_submission_available'=>(bool) $canSubmit,'clinic_payout_available'=>false],
         ];
         if ($audience !== 'customer') {
+            $result['clinic_fee']=$fixedFee;
             $result['finance'] = ['configured_commission_basis_points'=>$hasOrder ? ($row->commission_basis_points===null ? null : (int) $row->commission_basis_points) : null,
                 'configured_commission_satang'=>$hasOrder ? ($row->commission_satang===null ? null : (int) $row->commission_satang) : null,
-                'terms_status'=>$configuredTerms ? 'configured_not_tax_approved' : 'not_configured',
+                'terms_status'=>($configuredTerms||$fixedFee!==null) ? 'configured_not_tax_approved' : 'not_configured',
                 'gateway_fee_payer'=>$hasOrder ? $row->gateway_fee_payer : null,
                 'actual_gateway_fee_satang'=>$hasOrder && $row->gateway_fee_satang!==null ? (int) $row->gateway_fee_satang : null,
-                'recognized_platform_revenue_satang'=>null,'clinic_net_payable_satang'=>null,
+                'recognized_platform_revenue_satang'=>null,'clinic_net_payable_satang'=>$fixedFee['net_satang']??null,
                 'accounting_policy_status'=>'not_configured'];
         }
         return $result;

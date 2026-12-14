@@ -34,6 +34,7 @@ final class BookingFlowController extends Controller {
         $closed=in_array($b->status,['cancelled','rejected'],true);
         return [
             'flow_version'=>1,
+            'fee_policy_enabled'=>config('booking_fee.enabled',false)===true,
             'booking'=>['id'=>(int)$b->id,'version'=>(int)$b->version,'status'=>$b->status,'appointment_date'=>$b->appointment_date,'appointment_time'=>$b->appointment_time,'note'=>$b->note,'decision_note'=>$b->decision_note],
             'clinic'=>['id'=>(int)$b->clinic_id,'name'=>$clinic->name],
             'customer'=>['id'=>(int)$b->user_id,'name'=>DB::table('users')->where('id',$b->user_id)->value('name')],
@@ -43,6 +44,10 @@ final class BookingFlowController extends Controller {
                 'offered_at'=>CarbonImmutable::parse($a->offered_at,'UTC')->toIso8601String(),'expires_at'=>CarbonImmutable::parse($a->expires_at,'UTC')->toIso8601String(),
                 'accepted_at'=>$a->accepted_at?CarbonImmutable::parse($a->accepted_at,'UTC')->toIso8601String():null]:null,
             'workflow_status'=>$closed?$b->status:(!$a&&$b->status==='confirmed'?'legacy_confirmation_requires_agreement':$state),
+            'clinic_fee'=>$role==='customer'?null:(
+                \App\Support\FixedBookingFee::fromTerms($terms)
+                ?? ($a===null&&config('booking_fee.enabled',false)
+                    ? \App\Support\FixedBookingFee::quote(BookingFlow::satang($b->quoted_price,'quote'))+['estimate'=>true] : null)),
             'payment'=>$payment,
             'actions'=>['can_propose'=>$role==='clinic'&&!$closed&&!$locked,
                 'can_accept'=>$role==='customer'&&!$closed&&$state==='awaiting_customer',
@@ -56,7 +61,7 @@ final class BookingFlowController extends Controller {
     public function ownerShow(Request $r,int $booking){return $this->json($this->view($this->booking($r,$booking,'owner'),'owner'));}
     public function propose(Request $r,int $clinic,int $booking) {
         $actor=BookingFlow::user($r,'clinic',$clinic);$this->ready();
-        $this->keys($r,['booking_version','agreement_revision','details','sessions','location','total','original','discount','appointment_date','appointment_time','duration_minutes','expires_at','reschedule_terms','cancellation_terms','refund_terms','additional_cost_terms']);
+        $this->keys($r,['booking_version','agreement_revision','details','sessions','location','total','original','discount','appointment_date','appointment_time','duration_minutes','expires_at','reschedule_terms','cancellation_terms','refund_terms','additional_cost_terms','fee_policy']);
         $d=$r->validate([
             'booking_version'=>['required','integer','min:0'],'agreement_revision'=>['required','integer','min:0'],
             'details'=>['required','string','max:6000'],'sessions'=>['required','integer','min:1','max:999'],
@@ -67,6 +72,8 @@ final class BookingFlowController extends Controller {
             'reschedule_terms'=>['required','string','max:3000'],'cancellation_terms'=>['required','string','max:3000'],
             'refund_terms'=>['required','string','max:3000'],'additional_cost_terms'=>['required','string','max:3000'],
         ]);
+        if(config('booking_fee.enabled',false))
+            abort_unless($r->input('fee_policy')==='fixed_booking_fee_v1',422,'fee_policy_acknowledgement_required');
         $row=DB::transaction(function()use($r,$actor,$clinic,$booking,$d){
             $c=Clinic::whereKey($clinic)->lockForUpdate()->firstOrFail();BookingFlow::user($r,'clinic',$clinic);
             abort_unless($c->is_active,409,'clinic_unavailable');
@@ -82,6 +89,8 @@ final class BookingFlowController extends Controller {
                 'total_satang'=>$total,'original_satang'=>$original,'discount_satang'=>$discount,'currency'=>'THB','payment_mode'=>'full',
                 'appointment_date'=>$d['appointment_date'],'appointment_time'=>$d['appointment_time'],'duration_minutes'=>(int)$d['duration_minutes'],
                 'reschedule_terms'=>$d['reschedule_terms'],'cancellation_terms'=>$d['cancellation_terms'],'refund_terms'=>$d['refund_terms'],'additional_cost_terms'=>$d['additional_cost_terms']];
+            if(config('booking_fee.enabled',false))
+                $terms['clinic_fee']=\App\Support\FixedBookingFee::quote($total);
             BookingFlow::checkTime($c,$terms,$booking,false);
             $expiry=CarbonImmutable::parse($d['expires_at'])->utc();
             $visit=CarbonImmutable::createFromFormat('!Y-m-d H:i',$terms['appointment_date'].' '.$terms['appointment_time'],'Asia/Bangkok')->utc();
@@ -152,7 +161,7 @@ final class BookingFlowController extends Controller {
         if($role==='clinic')$query->where('b.clinic_id',$clinic)->whereExists(function($q)use($user){$q->selectRaw('1')->from('clinic_user')->whereColumn('clinic_user.clinic_id','b.clinic_id')->where('clinic_user.user_id',$user)->where('clinic_user.is_active',true);});
         $allowed=match($role){
             'customer'=>['terms_offered','terms_accepted','booking_rejected','booking_cancelled','order_created','order_repriced_after_agreement','transfer_evidence_submitted','bank_credit_manually_verified','transfer_evidence_rejected'],
-            'clinic'=>['clinic_transfer_recorded','clinic_transfer_received','booking_requested','terms_accepted','terms_declined','booking_cancelled','transfer_evidence_submitted','bank_credit_manually_verified','transfer_evidence_rejected'],
+            'clinic'=>['receipt_issued','terms_offered','clinic_transfer_recorded','clinic_transfer_received','booking_requested','terms_accepted','terms_declined','booking_cancelled','transfer_evidence_submitted','bank_credit_manually_verified','transfer_evidence_rejected'],
             default=>['clinic_transfer_recorded','clinic_transfer_received','booking_cancelled','terms_accepted','order_created','order_repriced_after_agreement','transfer_evidence_submitted','bank_credit_manually_verified','transfer_evidence_rejected'],
         };
         return $query->whereIn('event.kind',$allowed);
@@ -168,6 +177,7 @@ final class BookingFlowController extends Controller {
         $page=$q->orderByDesc('event.created_at')->orderByDesc('event.event_key')->paginate(20,['event.*','b.offer_name','b.clinic_id','b.quoted_price','c.name as clinic_name',$readColumn]);
         $items=array_map(fn($e)=>['event_key'=>$e->event_key,'kind'=>$e->kind,'booking_id'=>(int)$e->booking_id,'clinic_id'=>(int)$e->clinic_id,
             'clinic_name'=>$e->clinic_name,'offer_name'=>$e->offer_name,'amount_satang'=>(json_decode($e->details,true)['terms']['total_satang']??json_decode($e->details,true)['amount_satang']??json_decode($e->details,true)['quoted_amount_satang']??null),
+            'clinic_fee'=>$role==='customer'?null:(json_decode($e->details,true)['clinic_fee']??json_decode($e->details,true)['agreement_terms']['clinic_fee']??null),
             'occurred_at'=>CarbonImmutable::parse($e->created_at,'UTC')->toIso8601String(),'read_at'=>$e->read_at],$page->items());
         return $this->json(['flow_version'=>1,'events'=>$items,'pagination'=>['current_page'=>$page->currentPage(),'last_page'=>$page->lastPage(),'total'=>$page->total()],
             'delivery_channel'=>'in_app_poll','push_delivered'=>false]);

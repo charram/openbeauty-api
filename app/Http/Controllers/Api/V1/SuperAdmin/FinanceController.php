@@ -74,7 +74,7 @@ class FinanceController extends Controller
             'orders_total' => DB::table('finance_orders')->count(),
             'unpaid_orders_total' => DB::table('finance_orders')->where('payment_status', 'unpaid')->count(),
             'unpaid_quoted_amount_satang' => (int) DB::table('finance_orders')->where('payment_status', 'unpaid')->sum('amount_satang'),
-            'orders_missing_terms' => DB::table('finance_orders')->whereNull('commission_basis_points')->count(),
+            'orders_missing_terms' => DB::table('finance_orders')->whereNull('commission_basis_points')->whereNull('commission_satang')->count(),
             'received_amount_satang' => null, 'bank_received_amount_satang' => null,
             'platform_revenue_satang' => null, 'clinic_paid_amount_satang' => null,
         ]);
@@ -186,6 +186,7 @@ class FinanceController extends Controller
         $row = DB::transaction(function () use ($request, $order, $data) {
             $row = DB::table('finance_orders')->where('id', $order)->lockForUpdate()->first();
             abort_unless($row, 404);
+            abort_if(\App\Support\FixedBookingFee::fromSnapshot(json_decode($row->pricing_snapshot,true))!==null,409,'fixed_fee_terms_locked_reoffer_required');
             abort_if($row->payment_status !== 'unpaid', 409, 'paid_order_terms_are_locked');
             abort_if((int) $row->version !== (int) $data['version'], 409, 'finance_order_changed');
             $fields = ['commission_basis_points', 'commission_satang', 'gateway_fee_payer', 'version'];

@@ -12,7 +12,7 @@ try {
     foreach(['APP_CONFIG_CACHE','APP_ROUTES_CACHE'] as $key){$path=sys_get_temp_dir().'/booking_flow_'.bin2hex(random_bytes(10)).'.php';putenv($key.'='.$path);$_ENV[$key]=$path;$_SERVER[$key]=$path;}
     require $root.'/vendor/autoload.php';$app=require $root.'/bootstrap/app.php';
     $app->afterBootstrapping(\Illuminate\Foundation\Bootstrap\LoadConfiguration::class,function($app){
-        $app['config']->set('database.default','flow_test');$app['config']->set('database.connections',['flow_test'=>['driver'=>'sqlite','database'=>':memory:','prefix'=>'','foreign_key_constraints'=>true]]);
+        $app['config']->set('booking_fee.enabled',false);$app['config']->set('database.default','flow_test');$app['config']->set('database.connections',['flow_test'=>['driver'=>'sqlite','database'=>':memory:','prefix'=>'','foreign_key_constraints'=>true]]);
         $app['config']->set('cache.default','array');$app['config']->set('session.driver','array');$app['config']->set('queue.default','sync');$app['config']->set('logging.default','stderr');
     });$app->make(\Illuminate\Contracts\Console\Kernel::class)->bootstrap();
     if(DB::getDefaultConnection()!=='flow_test'||config('database.connections.flow_test.database')!==':memory:')throw new RuntimeException('isolation');

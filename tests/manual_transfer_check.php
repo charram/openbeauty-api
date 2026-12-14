@@ -25,7 +25,7 @@ try {
     require $root.'/vendor/autoload.php';
     $app = require $root.'/bootstrap/app.php';
     $app->afterBootstrapping(\Illuminate\Foundation\Bootstrap\LoadConfiguration::class, function ($app) {
-        $app['config']->set('database.default', 'super_test');
+        $app['config']->set('booking_fee.enabled',false);$app['config']->set('database.default', 'super_test');
         $app['config']->set('database.connections', ['super_test' => [
             'driver' => 'sqlite', 'database' => ':memory:', 'prefix' => '', 'foreign_key_constraints' => true,
         ]]);

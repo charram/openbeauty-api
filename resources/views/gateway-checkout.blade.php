@@ -42,7 +42,12 @@ $checkoutLocale = in_array($lang, ['th','en','ja'], true) ? $lang : 'en';
 <h1>Open Beauty · {{ $t('title') }}</h1>
 <p>{{ strtoupper($s->mode) }} · {{ $t('notice') }}</p>
 <section><strong>{{ $amount }} THB</strong><p>{{ $s->provider === 'omise' ? (['บัตรเครดิต/เดบิต · พร้อมเพย์ · ธนาคาร','Cards · PromptPay · Mobile banking','カード · PromptPay · 銀行','信用卡 · PromptPay · 银行','بطاقات · PromptPay · بنوك','Cartes · PromptPay · Banques'][$idx]) : 'PayPal' }}</p>
-@if($s->state === 'created')
+@if($s->state === 'created' && isset($savedCard) && $savedCard!==null)
+<section><strong>{{ $savedCard['brand'] }} · •••• {{ $savedCard['last_digits'] }}</strong>
+<p>{{ $t('notice') }}</p><form method="post" action="{{ $action }}">
+<input type="hidden" name="confirmed_saved_card" value="yes"><button type="submit">{{ ['th'=>'ยืนยันชำระเงิน','en'=>'Confirm payment','ja'=>'支払いを確認','zh'=>'确认付款','ar'=>'تأكيد الدفع','fr'=>'Confirmer le paiement'][$lang] ?? 'Confirm payment' }} · {{ $amount }} THB</button>
+</form></section>
+@elseif($s->state === 'created')
 <form id="checkout" method="post" action="{{ $action }}">
 <input type="hidden" name="omiseToken"><input type="hidden" name="omiseSource">
 <button id="pay" type="submit">{{ $t('open') }} · {{ $methodLabel }}</button>

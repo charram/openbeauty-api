@@ -54,16 +54,23 @@ final class GatewayPaymentController extends Controller {
  }
  public function create(Request $r,int $booking){
   $this->ready();$u=BookingFlow::user($r,'customer');
-  abort_unless(array_diff(array_keys($r->all()),['provider','language'])===[],422,'unsupported_fields');
-  $d=$r->validate(['provider'=>['required','in:omise,paypal'],'language'=>['nullable','in:th,en,ja,zh,ar,fr,zh_TW']]);
+  abort_unless(array_diff(array_keys($r->all()),['provider','language','saved_card_id'])===[],422,'unsupported_fields');
+  $d=$r->validate(['provider'=>['required','in:omise,paypal'],'language'=>['nullable','in:th,en,ja,zh,ar,fr,zh_TW'],'saved_card_id'=>['nullable','uuid']]);
   abort_unless(GatewayPayments::ready($d['provider']),503,'provider_credentials_required');
   if(GatewayPayments::mode()==='live')abort_unless(\App\Support\BookingDocuments::issuer()!==null,409,'company_receipt_profile_required');
   $s=DB::transaction(function()use($booking,$u,$d){
    $id=DB::table('finance_orders')->where('booking_id',$booking)->value('id');abort_unless($id,404);
    $o=$this->orderReady((int)$id,(int)$u->id);
+   $saved=$d['saved_card_id']??null;
+   if($saved!==null){
+    abort_unless($d['provider']==='omise'&&Schema::hasColumn('payment_gateway_sessions','saved_card_id'),422,'saved_card_not_supported');
+    $card=\App\Support\CustomerSavedCards::owned($saved,(int)$u->id);
+    $card=DB::table('customer_saved_cards')->where('id',$card->id)->lockForUpdate()->first();
+    \App\Support\CustomerSavedCards::usable($card);
+   }
    $s=DB::table('payment_gateway_sessions')->where('active_order_id',$id)->first();
    if($s){
-    abort_unless($s->mode===GatewayPayments::mode()&&$s->provider===$d['provider']&&(int)$s->order_version===(int)$o->version
+    abort_unless($s->mode===GatewayPayments::mode()&&$s->provider===$d['provider']&&($s->saved_card_id??null)===$saved&&(int)$s->order_version===(int)$o->version
        &&!CarbonImmutable::parse($s->expires_at,'UTC')->isPast(),409,'existing_checkout_session_requires_review');
     return $s;
    }
@@ -76,6 +83,7 @@ final class GatewayPaymentController extends Controller {
    DB::table('payment_gateway_sessions')->insert(['id'=>$id,'finance_order_id'=>$o->id,'active_order_id'=>$o->id,'mode'=>GatewayPayments::mode(),'user_id'=>$u->id,'order_version'=>$o->version,
     'provider'=>$d['provider'],'language'=>$d['language']??'en','amount_satang'=>$o->amount_satang,'token_hash'=>hash('sha256',$token),'encrypted_token'=>Crypt::encryptString($token),
     'state'=>'created','expires_at'=>now()->utc()->addMinutes(15),'created_at'=>now()->utc(),'updated_at'=>now()->utc()]);
+   if($saved!==null)DB::table('payment_gateway_sessions')->where('id',$id)->update(['saved_card_id'=>$saved]);
    return DB::table('payment_gateway_sessions')->find($id);
   });
   return $this->json(['mode'=>GatewayPayments::mode(),'session_id'=>$s->id,'checkout_url'=>$this->publicUrl($s,Crypt::decryptString($s->encrypted_token)),
@@ -87,18 +95,27 @@ final class GatewayPaymentController extends Controller {
   abort_unless(is_string($selected)&&in_array($selected,['credit_card','promptpay','mobile_banking_kbank','mobile_banking_bbl','mobile_banking_scb','mobile_banking_ktb','mobile_banking_bay','paypal'],true),422,'unsupported_payment_method');
   $view=['selectedMethod'=>$selected,'s'=>$s,'action'=>$this->publicUrl($s,$r->input('access'),'/start'),
     'publicKey'=>$s->provider==='omise'?config('payment_gateway.omise_public'):'',
+    'savedCard'=>($s->saved_card_id??null)!==null?\App\Support\CustomerSavedCards::publicCard(\App\Support\CustomerSavedCards::owned($s->saved_card_id,(int)$s->user_id)):null,
     'amount'=>BookingFlow::baht((int)$s->amount_satang)];
   return response()->view('gateway-checkout',$view)->header('Cache-Control','no-store, private')
    ->header('Referrer-Policy','no-referrer')->header('X-Frame-Options','DENY')->header('X-Robots-Tag','noindex, nofollow');
  }
  public function start(Request $r,string $id){
   $s=$this->session($r,$id,true);abort_unless(GatewayPayments::ready($s->provider),503,'provider_not_configured');
-  abort_unless(array_diff(array_keys($r->all()),['access','omiseToken','omiseSource'])===[],422,'unsupported_fields');
+  abort_unless(array_diff(array_keys($r->all()),['access','omiseToken','omiseSource','confirmed_saved_card'])===[],422,'unsupported_fields');
   $return=$this->publicUrl($s,$r->input('access'));
   $nonce=$r->input('omiseToken')?:$r->input('omiseSource');
-  if($s->provider==='omise')abort_unless(is_string($nonce)&&strlen($nonce)<=100&&preg_match('/\A(?:tokn|src)_(?:test_)?[a-z0-9]+\z/D',$nonce),422,'provider_token_required');
-  DB::transaction(function()use($s){
+  $savedCard=null;
+  if(($s->saved_card_id??null)!==null){
+   abort_unless($s->provider==='omise'&&in_array($r->input('confirmed_saved_card'),['yes','1',1,true],true),422,'confirm_saved_card_required');
+   abort_unless($nonce===null||$nonce==='',422,'saved_card_token_override_forbidden');
+   $savedCard=\App\Support\CustomerSavedCards::owned($s->saved_card_id,(int)$s->user_id);
+   \App\Support\CustomerSavedCards::verifyForPayment($savedCard);
+  }
+  if($s->provider==='omise'&&$savedCard===null)abort_unless(is_string($nonce)&&strlen($nonce)<=100&&preg_match('/\A(?:tokn|src)_(?:test_)?[a-z0-9]+\z/D',$nonce),422,'provider_token_required');
+  DB::transaction(function()use($s,$savedCard){
    $o=$this->orderReady((int)$s->finance_order_id,(int)$s->user_id);
+   if($savedCard!==null){$locked=DB::table('customer_saved_cards')->where('id',$savedCard->id)->lockForUpdate()->first();\App\Support\CustomerSavedCards::usable($locked);}
    abort_unless((int)$o->version===(int)$s->order_version&&(int)$o->amount_satang===(int)$s->amount_satang,409,'order_changed');
    abort_unless(DB::table('payment_gateway_sessions')->where('id',$s->id)->where('state','created')
       ->update(['state'=>'processing','updated_at'=>now()->utc()])===1,409,'checkout_already_started_do_not_pay_again');
@@ -108,8 +125,9 @@ final class GatewayPaymentController extends Controller {
   if($s->provider==='omise'){
    $data=['amount'=>(int)$s->amount_satang,'currency'=>'THB','return_uri'=>$return,'ref_id'=>$s->id,
     'metadata'=>['checkout_session'=>$s->id],'description'=>'Open Beauty '.strtoupper($s->mode).' '.$s->id];
-   $data[str_starts_with($nonce,'tokn_')?'card':'source']=$nonce;
-   if(str_starts_with($nonce,'src_')){
+   if($savedCard!==null){$data['customer']=$savedCard->provider_customer_id;$data['card']=$savedCard->provider_card_id;}
+   else $data[str_starts_with($nonce,'tokn_')?'card':'source']=$nonce;
+   if($savedCard===null&&str_starts_with($nonce,'src_')){
     $source=GatewayPayments::omise('sources/'.rawurlencode($nonce));
     abort_unless(($source['livemode']??null)===($s->mode==='live')&&($source['amount']??null)===(int)$s->amount_satang
       &&strtoupper($source['currency']??'')==='THB'&&in_array($source['type']??'',[

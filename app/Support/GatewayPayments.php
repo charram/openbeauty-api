@@ -38,6 +38,10 @@ final class GatewayPayments {
   abort_unless(($c['id']??null)===$s->provider_id&&($c['livemode']??null)===($s->mode==='live')
     &&($c['amount']??null)===(int)$s->amount_satang&&strtoupper($c['currency']??'')==='THB'
     &&($c['metadata']['checkout_session']??null)===$s->id,409,'provider_payment_mismatch');
+  if(($s->saved_card_id??null)!==null){
+   $saved=\Illuminate\Support\Facades\DB::table('customer_saved_cards')->find($s->saved_card_id);
+   abort_unless($saved&&($c['customer']??null)===$saved->provider_customer_id&&($c['card']['id']??null)===$saved->provider_card_id,409,'saved_charge_card_mismatch');
+  }
   if(($c['refunded_amount']??0)!==0||($c['disputed']??false)===true)return 'needs_review';
   if(($c['status']??'')==='successful'&&($c['paid']??false)===true&&($c['captured']??false)===true)return 'paid';
   if(in_array($c['status']??'', ['failed','expired','reversed'],true))return 'failed';

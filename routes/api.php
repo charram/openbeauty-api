@@ -215,3 +215,5 @@ require __DIR__.'/booking_flow.php';
 require __DIR__.'/manual_transfers.php';
 
 require __DIR__.'/payment_gateway.php';
+
+require __DIR__.'/customer_saved_cards.php';

@@ -213,3 +213,5 @@ require __DIR__.'/super_admin.php';
 require __DIR__.'/booking_flow.php';
 
 require __DIR__.'/manual_transfers.php';
+
+require __DIR__.'/payment_gateway.php';

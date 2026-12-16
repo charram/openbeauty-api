@@ -69,6 +69,10 @@ class FinanceWorkspace {
             && $row->credited_at !== null && $row->verified_at !== null
             && is_string($row->recipient_fingerprint) && is_string($row->account_fingerprint)
             && hash_equals($row->recipient_fingerprint,$row->account_fingerprint);
+        $gateway=$hasOrder?GatewayLedger::receipt((int)$row->order_id):null;
+        $gatewayVerified=$gateway&&$gateway->status==='captured'&&!$invalidSnapshot&&$recorded==='paid'
+            &&(int)$gateway->amount_satang===$quote&&$gateway->currency==='THB';
+        if($gatewayVerified)$verified=true;
         $issue = $invalidSnapshot ? 'invalid_order_snapshot' : (($recorded === 'paid' && !$verified) ? 'paid_without_verified_receipt' : ($recorded === 'refunded' ? 'refund_verification_not_connected' : null));
         // A receipt attached to a non-paid order must also be reviewed, never ignored.
         if ($manual && $hasOrder && $row->receipt_id !== null && !$verified) { $issue ??= 'receipt_order_mismatch'; }
@@ -89,14 +93,17 @@ class FinanceWorkspace {
                 'name'=>$hasOrder ? ($snapshot['offer_name']??null) : $row->offer_name],
             'order' => $hasOrder ? ['id'=>(int) $row->order_id,'reference'=>$row->reference,'version'=>(int) $row->order_version] : null,
             'payment' => ['status'=>$status,'recorded_status'=>$recorded,'evidence_status'=>$proof,'verified'=>$verified,
-                'verification_method'=>$verified ? 'owner_verified_bank_credit' : null,
+                'verification_method'=>$verified ? ($gatewayVerified?'gateway_verified_capture':'owner_verified_bank_credit') : null,
                 'amount_satang'=>$invalidSnapshot ? null : $quote,'currency'=>'THB','price_source'=>$hasOrder ? 'saved_order_snapshot' : 'saved_booking_quote',
                 'original_list_price_satang'=>$hasOrder ? ($snapshot['original_list_price_satang']??null) : null,
                 'discount_breakdown'=>$hasOrder ? ($snapshot['discount_breakdown']??null) : null,
                 'integrity_issue'=>$issue],
-            'company_receipt' => ['status'=>$verified ? 'manually_verified' : 'not_verified',
-                'amount_satang'=>$verified ? (int) $row->receipt_amount_satang : null,
-                'credited_at'=>$verified ? $this->utc($row->credited_at) : null],
+            'company_receipt' => ['status'=>$verified ? ($gatewayVerified?($gateway->settled_at?'gateway_settled':'gateway_captured'):'manually_verified') : 'not_verified',
+                'amount_satang'=>$verified ? ($gatewayVerified?(int)$gateway->amount_satang:(int)$row->receipt_amount_satang) : null,
+                'credited_at'=>$verified ? $this->utc($gatewayVerified?$gateway->captured_at:$row->credited_at) : null],
+            'gateway_payment'=>$gateway?['verified'=>(bool)$gatewayVerified,'amount_satang'=>(int)$gateway->amount_satang,'provider'=>$gateway->provider,'settled'=>$gateway->settled_at!==null&&$gateway->status==='captured',
+                'settled_at'=>$this->utc($gateway->settled_at),'bank_credit_satang'=>$gateway->bank_credit_satang===null?null:(int)$gateway->bank_credit_satang,
+                'platform_topup_satang'=>$gateway->platform_topup_satang===null?null:(int)$gateway->platform_topup_satang]:null,
             'clinic_payout' => ['status'=>'not_connected','amount_satang'=>null,'paid_at'=>null],
             'actions' => ['qr_payment_available'=>false,'manual_evidence_submission_available'=>(bool) $canSubmit,'clinic_payout_available'=>false],
         ];

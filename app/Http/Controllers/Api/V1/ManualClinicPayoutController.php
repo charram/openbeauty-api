@@ -34,12 +34,18 @@ final class ManualClinicPayoutController extends Controller {
             'bank_api_verified'=>false,'bank_transfer_initiated'=>false];
     }
     public function ownerShow(Request $r,int $order){
-        BookingFlow::user($r,'owner');$this->ready();$record=$this->projection($order);
+        BookingFlow::user($r,'owner');$this->ready();
+        $gateway=\App\Support\GatewayLedger::receipt($order);
+        if($gateway){
+            $session=DB::table('payment_gateway_sessions')->find($gateway->session_id);
+            app(GatewayPaymentController::class)->reconcile($session);
+        }
+        $record=$this->projection($order);
         $p=DB::table('finance_manual_clinic_payouts')->where('finance_order_id',$order)->first();
         $bank=ClinicPayoutAccounts::privateProfile($record['clinic']['id']);
         return $this->json(['contract_version'=>1,'order_id'=>$order,'clinic_id'=>$record['clinic']['id'],
             'order_version'=>$record['order']['version'],'reference'=>$record['order']['reference'],
-            'eligible'=>$record['payment']['verified']===true&&$record['booking']['status']==='confirmed'&&$bank['configured']&&!$p,
+            'eligible'=>$record['payment']['verified']===true&&(($record['gateway_payment']??null)===null||$record['gateway_payment']['settled']===true)&&$record['booking']['status']==='confirmed'&&$bank['configured']&&!$p,
             'clinic_fee'=>$record['clinic_fee']??null,'verified_received_satang'=>$record['company_receipt']['amount_satang'],'bank'=>$bank,
             'payout'=>$p?$this->record($p):null,'bank_transfer_initiated'=>false]);
     }
@@ -66,6 +72,9 @@ final class ManualClinicPayoutController extends Controller {
             abort_unless((int)$o->version===(int)$d['order_version'],409,'order_changed');
             abort_if(DB::table('finance_manual_clinic_payouts')->where('finance_order_id',$order)->exists(),409,'payout_already_recorded_do_not_transfer_again');
             $account=ClinicPayoutAccounts::latest((int)$o->clinic_id);abort_unless($account&&(int)$account->version===(int)$d['account_version'],409,'clinic_bank_changed');
+            abort_unless(($current['gateway_payment']??null)===null||$current['gateway_payment']['settled']===true,409,'gateway_settlement_not_verified');
+            if(($current['gateway_payment']??null)!==null)
+                abort_unless($at->gte(CarbonImmutable::parse($current['gateway_payment']['settled_at'],'UTC')),422,'payout_before_bank_settlement');
             $fee=\App\Support\FixedBookingFee::fromSnapshot(json_decode($o->pricing_snapshot,true));
             if($fee){
                 abort_unless($amount===$fee['net_satang'],422,'fixed_fee_net_amount_mismatch');

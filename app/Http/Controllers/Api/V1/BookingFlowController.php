@@ -153,16 +153,16 @@ final class BookingFlowController extends Controller {
     private function eventsQuery(string $role,int $user,?int $clinic) {
         $flow=DB::table('booking_flow_events')->selectRaw("event_key, booking_id, kind, created_at, details");
         $finance=DB::table('finance_order_events as e')->join('finance_orders as f','f.id','=','e.finance_order_id')->join('clinic_booking_requests as fb',function($join){$join->on('fb.id','=','f.booking_id')->on('fb.user_id','=','f.user_id')->on('fb.clinic_id','=','f.clinic_id');})
-            ->whereIn('e.action',['order_created','order_repriced_after_agreement','transfer_evidence_submitted','bank_credit_manually_verified','transfer_evidence_rejected'])
+            ->whereIn('e.action',['order_created','order_repriced_after_agreement','transfer_evidence_submitted','bank_credit_manually_verified','transfer_evidence_rejected','gateway_payment_captured','gateway_payment_review','gateway_funds_available'])
             ->selectRaw("'finance_' || e.id as event_key, f.booking_id, e.action as kind, e.created_at, e.after_values as details");
         $query=DB::query()->fromSub($flow->unionAll($finance),'event')
             ->join('clinic_booking_requests as b','b.id','=','event.booking_id')->join('clinics as c','c.id','=','b.clinic_id');
         if($role==='customer')$query->where('b.user_id',$user);
         if($role==='clinic')$query->where('b.clinic_id',$clinic)->whereExists(function($q)use($user){$q->selectRaw('1')->from('clinic_user')->whereColumn('clinic_user.clinic_id','b.clinic_id')->where('clinic_user.user_id',$user)->where('clinic_user.is_active',true);});
         $allowed=match($role){
-            'customer'=>['terms_offered','terms_accepted','booking_rejected','booking_cancelled','order_created','order_repriced_after_agreement','transfer_evidence_submitted','bank_credit_manually_verified','transfer_evidence_rejected'],
-            'clinic'=>['receipt_issued','terms_offered','clinic_transfer_recorded','clinic_transfer_received','booking_requested','terms_accepted','terms_declined','booking_cancelled','transfer_evidence_submitted','bank_credit_manually_verified','transfer_evidence_rejected'],
-            default=>['clinic_transfer_recorded','clinic_transfer_received','booking_cancelled','terms_accepted','order_created','order_repriced_after_agreement','transfer_evidence_submitted','bank_credit_manually_verified','transfer_evidence_rejected'],
+            'customer'=>['terms_offered','terms_accepted','booking_rejected','booking_cancelled','order_created','order_repriced_after_agreement','transfer_evidence_submitted','bank_credit_manually_verified','transfer_evidence_rejected','gateway_payment_captured','gateway_payment_review','gateway_funds_available'],
+            'clinic'=>['receipt_issued','terms_offered','clinic_transfer_recorded','clinic_transfer_received','booking_requested','terms_accepted','terms_declined','booking_cancelled','transfer_evidence_submitted','bank_credit_manually_verified','transfer_evidence_rejected','gateway_payment_captured','gateway_payment_review','gateway_funds_available'],
+            default=>['clinic_transfer_recorded','clinic_transfer_received','booking_cancelled','terms_accepted','order_created','order_repriced_after_agreement','transfer_evidence_submitted','bank_credit_manually_verified','transfer_evidence_rejected','gateway_payment_captured','gateway_payment_review','gateway_funds_available'],
         };
         return $query->whereIn('event.kind',$allowed);
     }

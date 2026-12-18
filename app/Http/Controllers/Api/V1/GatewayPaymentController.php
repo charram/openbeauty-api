@@ -48,9 +48,11 @@ final class GatewayPaymentController extends Controller {
      ->where('s.user_id',$u->id)->where('f.booking_id',$r->query('booking'))->whereNotNull('s.active_order_id')
      ->where('s.mode',GatewayPayments::mode())->select('s.id','s.state','s.provider')->first();
   }
+  $mayStart = !\App\Support\FinanceRuntimeControl::checkoutPaused();
   return $this->json(['current_session'=>$active,'mode'=>GatewayPayments::mode(),'enabled'=>GatewayPayments::enabled()&&Schema::hasTable('payment_gateway_sessions'),
-    'omise'=>GatewayPayments::ready('omise'),'paypal'=>GatewayPayments::ready('paypal'),
-    'real_payment_enabled'=>GatewayPayments::enabled()&&Schema::hasTable('payment_gateway_sessions')&&GatewayPayments::mode()==='live'&&(GatewayPayments::ready('omise')||GatewayPayments::ready('paypal')),'real_payout_enabled'=>false]);
+    'omise'=>$mayStart&&GatewayPayments::ready('omise'),
+    'paypal'=>$mayStart&&GatewayPayments::ready('paypal'),
+    'real_payment_enabled'=>$mayStart&&GatewayPayments::enabled()&&Schema::hasTable('payment_gateway_sessions')&&GatewayPayments::mode()==='live'&&(GatewayPayments::ready('omise')||GatewayPayments::ready('paypal')),'real_payout_enabled'=>false]);
  }
  public function create(Request $r,int $booking){
   $this->ready();$u=BookingFlow::user($r,'customer');
@@ -74,6 +76,7 @@ final class GatewayPaymentController extends Controller {
        &&!CarbonImmutable::parse($s->expires_at,'UTC')->isPast(),409,'existing_checkout_session_requires_review');
     return $s;
    }
+   abort_if(\App\Support\FinanceRuntimeControl::checkoutPaused(),503,'gateway_checkout_paused');
    abort_unless($o->payment_status==='unpaid',409,'payment_already_in_progress');
    if(GatewayPayments::mode()==='live'){
     DB::table('finance_orders')->where('id',$o->id)->update(['payment_status'=>'pending','version'=>(int)$o->version+1,'updated_at'=>now()->utc()]);

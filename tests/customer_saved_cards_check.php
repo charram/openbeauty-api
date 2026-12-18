@@ -35,6 +35,24 @@ try {
     $routes=0;$auth=true;foreach($app['router']->getRoutes() as $route){if(str_contains($route->uri(),'booking-flow')){$routes++;$auth=$auth&&in_array('auth:sanctum',$route->gatherMiddleware(),true);}}
     $check('All workflow endpoints require Sanctum',$routes>=15&&$auth);
     $body=['clinic_id'=>901,'offer_kind'=>'services','offer_id'=>'s901','request_key'=>'flow-one','appointment_date'=>'2026-12-13','appointment_time'=>'11:00'];
+    (require $root.'/database/migrations/2026_12_18_060000_create_platform_activity_events.php')->up();
+    $control = function (int $id, bool $paused, int $version) {
+        $request = Request::create('/synthetic', 'POST', ['paused' => $paused, 'version' => $version]);
+        $request->setUserResolver(fn () => User::find($id));
+        try {
+            return app(\App\Http\Controllers\Api\V1\SuperAdmin\OperationalConsoleController::class)
+                ->updateBookingControl($request)->getStatusCode();
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpExceptionInterface $e) {
+            return $e->getStatusCode();
+        }
+    };
+    $check('Booking setting requires the designated owner', $control(601, true, 0) === 403);
+    $check('Owner can pause new appointments', $control(9, true, 0) === 200);
+    [$blocked] = $call(501, 'store', [], $body);
+    $check('New booking is blocked while paused', $blocked === 503 && DB::table('clinic_booking_requests')->count() === 0);
+    $check('Stale setting write is rejected', $control(9, false, 0) === 409);
+    $check('Owner can resume new appointments', $control(9, false, 1) === 200);
+    $check('Setting changes are logged', DB::table('platform_activity_events')->count() === 2);
     [$code,$response]=$call(501,'store',[],$body);$booking=$response['data']['id']??0;
     $check('Initial booking stores request and atomic notification',$code===201&&DB::table('booking_flow_events')->where('kind','booking_requested')->count()===1&&DB::table('booking_flow_requests')->count()===1);
     $call(501,'store',[],$body);$check('Retry does not duplicate booking notification',DB::table('clinic_booking_requests')->count()===1&&DB::table('booking_flow_events')->count()===1);
@@ -383,6 +401,31 @@ try {
     $check('Insufficient settlement cannot unlock fixed clinic net payout',$c===422);
     [$c]=$settlement(9,'settle',$lo,$sd);$check('Owner verifies actual bank funds separately from captured amount',$c===200);
     [$c]=$settlement(9,'settle',$lo,$sd);$check('Settlement cannot be confirmed twice',$c===409);
+    $financeReport = function (int $actor, int $clinic, string $date) {
+        $request = Request::create('/synthetic-report', 'GET', [
+            'start' => $date, 'end' => $date, 'clinic_id' => $clinic,
+        ]);
+        $request->setUserResolver(fn () => User::find($actor));
+        try {
+            $response = app(\App\Http\Controllers\Api\V1\SuperAdmin\FinanceReportController::class)($request);
+            return [$response->getStatusCode(), $response->getData(true)['data']];
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpExceptionInterface $error) {
+            return [$error->getStatusCode(), []];
+        }
+    };
+    [$restricted] = $financeReport(601, 901, '2026-12-12');
+    $check('Finance reporting remains owner-only', $restricted === 403);
+    [$reportCode, $reportData] = $financeReport(9, 901, '2026-12-12');
+    $check('Finance report separates received bank cash, live capture and settlement',
+        $reportCode === 200 && ($reportData['totals']['bank_received'] ?? 0) === 120000
+        && ($reportData['totals']['gateway_captured'] ?? 0) === 250000
+        && ($reportData['totals']['gateway_bank_credit'] ?? 0) === 245000);
+    [, $otherClinicReport] = $financeReport(9, 902, '2026-12-12');
+    [, $priorDayReport] = $financeReport(9, 901, '2026-12-11');
+    $check('Finance report scopes by clinic and Bangkok calendar date',
+        ($otherClinicReport['totals']['gateway_captured'] ?? null) === 0
+        && ($priorDayReport['totals']['bank_received'] ?? null) === 0);
+
     [$c,$instruction]=$payoutCall(9,'ownerShow',[$lo]);
     $check('Verified settlement unlocks exact saved clinic net amount',
       $c===200&&$instruction['data']['eligible']===true&&$instruction['data']['clinic_fee']['fee_satang']===30000
@@ -397,6 +440,31 @@ try {
     $check('Live-mode journey ends with clinic-confirmed receipt without rewriting gross payment',
       $c===200&&DB::table('finance_manual_clinic_payouts')->find($lp)->status==='clinic_confirmed_received'
       &&DB::table('finance_orders')->where('id',$lo)->value('amount_satang')===250000);
+    // Read the same booking across all three inboxes, including additional pages.
+    $eventsForBooking=function($actor,$method,$args)use($call,$lb){
+      $events=[];
+      for($page=1;;$page++){
+        [$status,$response]=$call($actor,$method,$args,['page'=>$page]);
+        if($status!==200)throw new RuntimeException('Could not read role inbox');
+        foreach($response['data']['events'] as $event){
+          if($event['booking_id']===(int)$lb)$events[$event['kind']]=$event;
+        }
+        if($page>=$response['data']['pagination']['last_page'])return $events;
+      }
+    };
+    $customerGatewayEvents=$eventsForBooking(501,'customerEvents',[]);
+    $clinicGatewayEvents=$eventsForBooking(601,'clinicEvents',[901]);
+    $ownerGatewayEvents=$eventsForBooking(9,'ownerEvents',[]);
+    $check('Same gateway payment reaches customer, clinic and owner inboxes',
+      ($customerGatewayEvents['gateway_payment_captured']['amount_satang']??null)===250000
+      &&($clinicGatewayEvents['gateway_payment_captured']['amount_satang']??null)===250000
+      &&($ownerGatewayEvents['gateway_payment_captured']['amount_satang']??null)===250000);
+    $check('Bank settlement and payout use the saved clinic terms in authorized inboxes',
+      ($clinicGatewayEvents['gateway_funds_available']['clinic_fee']['net_satang']??null)===220000
+      &&($clinicGatewayEvents['clinic_transfer_recorded']['amount_satang']??null)===220000
+      &&($ownerGatewayEvents['clinic_transfer_received']['amount_satang']??null)===220000
+      &&!isset($customerGatewayEvents['clinic_transfer_recorded'])
+      &&($customerGatewayEvents['gateway_payment_captured']['clinic_fee']??null)===null);
     $refund=true;[$c]=$sg(501,'check',[$lsid]);
     $check('Provider reversal flags receipt and blocks further payout eligibility',
       $c===200&&DB::table('finance_gateway_receipts')->where('finance_order_id',$lo)->value('status')==='needs_review');
@@ -481,6 +549,214 @@ try {
     [$c,$list]=$cards(501,'index');$check('Deleted card no longer selectable',$c===200&&$list['data']['cards']===[]);
     $check('Removal creates no additional payment receipt',DB::table('finance_gateway_receipts')->count()===$receipts);
 
+
+    // Existing clinic UI reads authenticated favorites and scoped review data.
+    Schema::create('services', function(Blueprint $t){$t->id();});
+    foreach([
+      '2026_07_22_105342_create_reviews_table.php',
+      '2026_07_22_105348_create_favorites_table.php',
+      '2026_12_17_100000_create_booking_owner_notes.php',
+    ] as $migration)(require $root.'/database/migrations/'.$migration)->up();
+    $engagement=function(?int $id,string $method,int $key,array $body=[],bool $notes=false){
+      $request=Request::create('/synthetic-engagement', $body===[]?'GET':'POST',$body);
+      $request->setUserResolver(fn()=>$id?User::find($id):null);
+      $controller=$notes
+        ?app(\App\Http\Controllers\Api\V1\BookingOwnerNoteController::class)
+        :app(\App\Http\Controllers\Api\V1\ClinicEngagementController::class);
+      try {
+        $response=$controller->$method($request,$key);
+        return [$response->getStatusCode(),$response->getData(true)['data']];
+      } catch(\Symfony\Component\HttpKernel\Exception\HttpExceptionInterface $error) {
+        return [$error->getStatusCode(),[]];
+      }
+    };
+    [$status]=$engagement(null,'favorite',901);
+    $check('Favorite data requires customer sign-in',$status===401);
+    foreach([true,true] as $favorite)[$status,$favoriteData]=$engagement(501,'saveFavorite',901,['favorite'=>$favorite]);
+    [$foreignStatus,$foreignFavorite]=$engagement(502,'favorite',901);
+    $check('Favorite is scoped and repeated save produces exactly one row',
+      $status===200&&$favoriteData['favorite']===true&&$foreignStatus===200&&$foreignFavorite['favorite']===false&&DB::table('favorites')->count()===1);
+    [$status,$data]=$engagement(501,'saveFavorite',901,['favorite'=>false]);
+    $check('Heart can remove the saved clinic',$status===200&&$data['favorite']===false&&DB::table('favorites')->count()===0);
+    foreach([[901,5,true],[901,3,false],[902,4,true]] as [$clinicId,$rating,$verified]){
+      DB::table('reviews')->insert(['user_id'=>501,'clinic_id'=>$clinicId,'rating'=>$rating,'comment'=>'Synthetic review','is_verified'=>$verified,'created_at'=>now(),'updated_at'=>now()]);
+    }
+    [$status,$public]=$engagement(null,'publicReviews',901);
+    [$clinicStatus,$clinicReviews]=$engagement(601,'clinicReviews',901);
+    [$foreignStatus]=$engagement(602,'clinicReviews',901);
+    $check('Public reviews expose verified records without customer identifiers',
+      $status===200&&$public['total']===1&&$public['reviews'][0]['rating']===5&&!array_key_exists('user_id',$public['reviews'][0]));
+    $check('Clinic admin reviews include only its clinic and deny other clinics',
+      $clinicStatus===200&&$clinicReviews['total']===2&&$foreignStatus===403);
+    [$forbidden]=$engagement(601,'show',(int)$lb,[],true);
+    [$wrongOwner]=$engagement(10,'show',(int)$lb,[],true);
+    [$savedStatus,$savedNote]=$engagement(9,'store',(int)$lb,['note'=>'Synthetic private note','version'=>0],true);
+    [$stale]=$engagement(9,'store',(int)$lb,['note'=>'Stale editor','version'=>0],true);
+    [$readStatus,$readNote]=$engagement(9,'show',(int)$lb,[],true);
+    [$bookingStatus,$visibleBooking]=$call(501,'show',[$lb]);
+    $check('Only designated owner can read and save booking note, and stale writes conflict',
+      $forbidden===403&&$wrongOwner===403&&$savedStatus===200&&$savedNote['version']===1&&$stale===409
+      &&$readStatus===200&&$readNote['note']==='Synthetic private note'
+      &&$bookingStatus===200&&!str_contains(json_encode($visibleBooking),'Synthetic private note'));
+
+    (require $root.'/database/migrations/2026_12_17_110000_link_reviews_to_booking_visits.php')->up();
+    $visitBooking=DB::table('clinic_booking_requests')->find($lb);
+    $version=(int)$visitBooking->version;
+    [$status]=$call(501,'submitVisitReview',[$lb],['rating'=>5]);
+    [$futureStatus]=$call(601,'completeVisit',[901,$lb],['booking_version'=>$version]);
+    $check('Reviews require a recorded visit and clinic cannot close a future appointment',
+      $status===409&&$futureStatus===409);
+    $visitTime=\Carbon\CarbonImmutable::parse(
+      $visitBooking->appointment_date.' '.$visitBooking->appointment_time,'Asia/Bangkok'
+    )->addHour();
+    \Carbon\Carbon::setTestNow($visitTime);
+    \Carbon\CarbonImmutable::setTestNow($visitTime);
+    $beforeVisitMoney=DB::table('finance_orders')->where('booking_id',$lb)->first();
+    [$foreign]=$call(602,'completeVisit',[901,$lb],['booking_version'=>$version]);
+    [$clinicStatus,$clinicVisit]=$call(601,'completeVisit',[901,$lb],['booking_version'=>$version]);
+    [$repeat]=$call(601,'completeVisit',[901,$lb],['booking_version'=>$version]);
+    [$otherReview]=$call(502,'submitVisitReview',[$lb],['rating'=>5]);
+    [$reviewStatus,$customerVisit]=$call(501,'submitVisitReview',[$lb],['rating'=>5,'comment'=>'Synthetic completed visit']);
+    [$repeatReview]=$call(501,'submitVisitReview',[$lb],['rating'=>1]);
+    [$ownerStatus,$ownerVisit]=$call(9,'ownerShow',[$lb]);
+    foreach (['publicReviews'=>null,'clinicReviews'=>601,'ownerReviews'=>9] as $method=>$viewer) {
+      [$reviewListStatus,$reviewList]=$engagement($viewer,$method,901);
+      $check('Submitted visit review reaches '.$method,
+        $reviewListStatus===200
+        &&count(array_filter($reviewList['reviews'], fn ($item) =>
+          $item['comment']==='Synthetic completed visit' && $item['rating']===5 && $item['verified']===true
+        ))===1);
+    }
+    foreach ([null,501,601,10] as $viewer) {
+      [$reviewListStatus]=$engagement($viewer,'ownerReviews',901);
+      $check('Platform review listing enforces owner access', $reviewListStatus===($viewer===null?401:403));
+    }
+
+    $check('Visit completion is scoped to the clinic, visible to all three roles and idempotent',
+      $foreign===403&&$clinicStatus===200&&$repeat===200&&$ownerStatus===200
+      &&$clinicVisit['data']['service_visit']['completed_at']!==null
+      &&$clinicVisit['data']['service_visit']['completed_at']===$customerVisit['data']['service_visit']['completed_at']
+      &&$clinicVisit['data']['service_visit']['completed_at']===$ownerVisit['data']['service_visit']['completed_at']
+      &&DB::table('booking_flow_events')->where('event_key','visit_completed_'.$lb)->count()===1);
+    $check('Only visiting customer can submit one verified review, without modifying payment',
+      $otherReview===404&&$reviewStatus===200&&$repeatReview===200
+      &&$customerVisit['data']['service_visit']['rating']===5
+      &&$ownerVisit['data']['service_visit']['rating']===5
+      &&($ownerVisit['data']['service_visit']['review_comment']??null)==='Synthetic completed visit'
+      &&!array_key_exists('review_comment',$customerVisit['data']['service_visit'])
+      &&DB::table('reviews')->where('booking_id',$lb)->where('is_verified',true)->count()===1
+      &&$beforeVisitMoney==DB::table('finance_orders')->where('booking_id',$lb)->first());
+
+    (require $root.'/database/migrations/2026_07_14_160120_create_personal_access_tokens_table.php')->up();
+    (require $root.'/database/migrations/2026_12_17_120000_create_clinic_push_subscriptions.php')->up();
+    config(['clinic_push.enabled'=>true,'services.firebase.credentials'=>__FILE__,
+      'clinic_push.vapid'=>str_repeat('A',87),'clinic_push.firebase'=>[
+        'apiKey'=>'synthetic','projectId'=>'synthetic','messagingSenderId'=>'123','appId'=>'synthetic',
+    ]]);
+    $push=function(int $userId, int $clinicId, string $method,array $params){
+      $user=User::findOrFail($userId);
+      $session=\Laravel\Sanctum\PersonalAccessToken::where('tokenable_id',$userId)->first();
+      if ($session) $user->withAccessToken($session);
+      $request=Request::create('/synthetic-push',$method==='settings'?'GET':'POST',$params);
+      $request->setUserResolver(fn()=>$user);
+      try {
+        $response=app(\App\Http\Controllers\Api\V1\ClinicPushController::class)->$method($request,$clinicId);
+        return [$response->getStatusCode(),$response->getData(true)['data']];
+      } catch(\Symfony\Component\HttpKernel\Exception\HttpExceptionInterface $e) {
+        return [$e->getStatusCode(),[]];
+      }
+    };
+    $device='71f855b1-63b4-4d96-ab76-e12fbaf101ae';
+    $token='synthetic_push_token_only_for_test';
+    [$noSession]=$push(601,901,'settings',['device_id'=>$device]);
+    $ownedSession=User::findOrFail(601)->createToken('synthetic-clinic')->accessToken;
+    [$differentClinic]=$push(601,902,'update',['device_id'=>$device,'enabled'=>true,'token'=>$token]);
+    [$saved,$pushData]=$push(601,901,'update',['device_id'=>$device,'enabled'=>true,'token'=>$token]);
+    [$read,$settings]=$push(601,901,'settings',['device_id'=>$device]);
+    $subscription=DB::table('clinic_push_subscriptions')->first();
+    $check('Clinic push is scoped to a signed-in clinic session and never exposes the stored token',
+       $noSession===403&&$differentClinic===403&&$saved===200&&$pushData['subscribed']===true&&
+       $read===200&&$settings['subscribed']===true&&!str_contains(json_encode($settings),$token)&&
+       $subscription&&$subscription->encrypted_token!==$token&&$subscription->session_id==$ownedSession->id);
+    [$off,$offData]=$push(601,901,'update',['device_id'=>$device,'enabled'=>false]);
+    $check('Clinic can turn off browser notifications',
+       $off===200&&$offData['subscribed']===false&&DB::table('clinic_push_subscriptions')->count()===0);
+    $push(601,901,'update',['device_id'=>$device,'enabled'=>true,'token'=>$token]);
+    $ownedSession->delete();
+    $check('Revoked session removes notification subscription',
+       DB::table('clinic_push_subscriptions')->count()===0);
+    $readinessRoute = collect(app('router')->getRoutes()->getRoutes())->first(
+        fn ($route) => $route->uri() === 'api/v1/super-admin/runtime-settings/readiness'
+    );
+    $check('Release readiness endpoint uses designated owner middleware',
+        $readinessRoute !== null && in_array(\App\Http\Middleware\RequireSuperAdminOwner::class,
+            $readinessRoute->gatherMiddleware(), true));
+    $readiness = app(\App\Http\Controllers\Api\V1\SuperAdmin\OperationalConsoleController::class)
+        ->readiness()->getData(true)['data']['checks'];
+    $check('Release readiness distinguishes present and missing tables',
+        collect($readiness)->firstWhere('name', 'customer_saved_cards')['ready'] === true
+        && collect($readiness)->firstWhere('name', 'clinic_reference_options')['ready'] === false
+        && collect($readiness)->firstWhere('name', 'clinic_reference_options')['migration']
+            === '2026_12_18_070000_create_clinic_reference_options.php');
+    Schema::table('users', function (Blueprint $table) {
+        if (!Schema::hasColumn('users', 'password')) $table->string('password')->nullable();
+        if (!Schema::hasColumn('users', 'email_verified_at')) $table->timestamp('email_verified_at')->nullable();
+        if (!Schema::hasColumn('users', 'updated_at')) $table->timestamp('updated_at')->nullable();
+    });
+    $ownerPassword = 'synthetic-owner-password';
+    foreach ([9,10] as $ownerId) {
+        DB::table('users')->where('id', $ownerId)->update([
+            'password' => \Illuminate\Support\Facades\Hash::make($ownerPassword),
+            'email_verified_at' => now(),
+        ]);
+    }
+    (require $root.'/database/migrations/2026_12_18_090000_create_platform_owner.php')->up();
+    $profile = app(\App\Http\Controllers\Api\V1\SuperAdmin\OwnerProfileController::class);
+    $profileRequest = Request::create('/synthetic-profile', 'POST', ['name' => 'Verified owner profile']);
+    $profileRequest->setUserResolver(fn () => User::find(9));
+    $profileResult = $profile->update($profileRequest)->getData(true)['data']['user'];
+    $check('Owner profile reads and updates the authenticated owner',
+        $profileResult['name'] === 'Verified owner profile'
+        && User::find(9)->name === 'Verified owner profile'
+        && !array_key_exists('password', $profileResult));
+    $ownerAccount = User::find(9);
+    $keptToken = $ownerAccount->createToken('synthetic-current')->accessToken;
+    $otherToken = $ownerAccount->createToken('synthetic-other')->accessToken;
+    $newPassword = 'new-synthetic-owner-password';
+    $passwordRequest = Request::create('/synthetic-password', 'POST', [
+        'current_password' => $ownerPassword, 'password' => $newPassword,
+        'password_confirmation' => $newPassword,
+    ]);
+    $passwordRequest->setUserResolver(fn () => User::find(9)->withAccessToken($keptToken));
+    $profile->password($passwordRequest);
+    $check('Password update persists and revokes other sessions only',
+        \Illuminate\Support\Facades\Hash::check($newPassword, User::find(9)->password)
+        && DB::table('personal_access_tokens')->where('id', $keptToken->id)->exists()
+        && !DB::table('personal_access_tokens')->where('id', $otherToken->id)->exists());
+    $ownerPassword = $newPassword;
+    $ownerTransfer = function (int $actor, string $password, int $target, string $email) {
+        $request = Request::create('/synthetic-owner-transfer', 'POST', [
+            'target_id' => $target, 'target_email' => $email,
+            'current_password' => $password, 'version' => 0,
+        ]);
+        $request->setUserResolver(fn () => User::find($actor));
+        try {
+            return app(\App\Http\Controllers\Api\V1\SuperAdmin\PlatformOwnerController::class)
+                ->transfer($request)->getStatusCode();
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpExceptionInterface $error) {
+            return $error->getStatusCode();
+        }
+    };
+    $check('Ownership transfer rejects a non-owner and incorrect password',
+        $ownerTransfer(10, $ownerPassword, 9, \App\Support\SuperAdminAccess::EMAIL) === 403
+        && $ownerTransfer(9, 'wrong', 10, 'foreign@example.test') === 403);
+    $check('Ownership transfer does not promote a customer',
+        $ownerTransfer(9, $ownerPassword, 501, 'a@example.test') === 422);
+    $check('Verified Super Admin becomes the only owner after transfer',
+        $ownerTransfer(9, $ownerPassword, 10, 'foreign@example.test') === 200
+        && \App\Support\SuperAdminAccess::allows(User::find(10))
+        && !\App\Support\SuperAdminAccess::allows(User::find(9))
+        && DB::table('platform_activity_events')->where('action', 'platform_owner.transferred')->count() === 1);
     $report['result']=$report['failures']?'FAIL':'PASS';DB::disconnect('flow_test');
 }catch(Throwable $e){$report['result']='TEST_STOPPED';$report['error_class']=get_class($e);$report['message']=$e->getMessage();$report['error_file']=str_replace($root??'', '[project]', $e->getFile());$report['error_line']=$e->getLine();}
 echo json_encode($report,JSON_PRETTY_PRINT|JSON_UNESCAPED_UNICODE).PHP_EOL;exit(($report['result']??'')==='PASS'?0:1);

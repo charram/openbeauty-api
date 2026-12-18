@@ -62,7 +62,7 @@ final class BookingFlow {
             $last=self::latest((int)$booking->id);
             if($last)$fee=FixedBookingFee::fromTerms(json_decode($last->terms,true));
         }
-        if(!$fee&&!self::latest((int)$booking->id)&&config('booking_fee.enabled',false))
+        if(!$fee&&!self::latest((int)$booking->id)&&FinanceRuntimeControl::feeEnabled())
             $fee=FixedBookingFee::quote(self::satang($booking->quoted_price,'quote'))+['estimate'=>true];
         if($fee)$details['clinic_fee']=$fee;
         DB::table('booking_flow_events')->insertOrIgnore([

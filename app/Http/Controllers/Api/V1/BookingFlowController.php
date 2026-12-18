@@ -9,6 +9,7 @@ use App\Support\FinanceWorkspace;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\ValidationException;
 
 final class BookingFlowController extends Controller {
@@ -22,6 +23,117 @@ final class BookingFlowController extends Controller {
         if($role==='clinic')$q->where('clinic_id',$clinic);
         $b=$q->first();abort_unless($b,404);return $b;
     }
+    private function completedVisit(int $booking): ?object
+    {
+        return DB::table('booking_flow_events')->where('booking_id', $booking)
+            ->where('event_key', 'visit_completed_'.$booking)->first(['created_at']);
+    }
+
+    private function visitCanClose(object $booking, string $agreementStatus): bool
+    {
+        if ($booking->status !== 'confirmed' || $agreementStatus !== 'accepted' ||
+            !$booking->appointment_date || !$booking->appointment_time) {
+            return false;
+        }
+
+        $local = $booking->appointment_date.' '.substr($booking->appointment_time, 0, 5);
+        return CarbonImmutable::createFromFormat('!Y-m-d H:i', $local, 'Asia/Bangkok')->lte(CarbonImmutable::now());
+    }
+
+    public function completeVisit(Request $request, int $clinic, int $booking)
+    {
+        $actor = BookingFlow::user($request, 'clinic', $clinic);
+        $this->ready();
+        $this->keys($request, ['booking_version']);
+        $data = $request->validate(['booking_version' => ['required', 'integer', 'min:0']]);
+
+        $row = DB::transaction(function () use ($actor, $request, $clinic, $booking, $data) {
+            Clinic::whereKey($clinic)->lockForUpdate()->firstOrFail();
+            BookingFlow::user($request, 'clinic', $clinic);
+            $row = DB::table('clinic_booking_requests')->where('id', $booking)
+                ->where('clinic_id', $clinic)->lockForUpdate()->first();
+            abort_unless($row, 404);
+            if ($this->completedVisit($booking)) return $row;
+
+            abort_unless((int) $row->version === (int) $data['booking_version'], 409, 'booking_changed');
+            abort_unless($this->visitCanClose($row, BookingFlow::status(BookingFlow::latest($booking))), 409, 'visit_not_ready');
+            BookingFlow::event($row, (int) $actor->id, 'visit_completed', 'visit_completed_'.$booking);
+
+            return $row;
+        }, 3);
+
+        return $this->json($this->view($row, 'clinic'));
+    }
+
+    public function submitVisitReview(Request $request, int $booking)
+    {
+        $actor = BookingFlow::user($request, 'customer');
+        $this->ready();
+        abort_unless(Schema::hasColumn('reviews', 'booking_id'), 503, 'visit_reviews_migration_required');
+        $this->keys($request, ['rating', 'comment', 'photos', 'video']);
+        $data = $request->validate([
+            'rating' => ['required', 'integer', 'between:1,5'],
+            'comment' => ['nullable', 'string', 'max:2000'],
+            'photos' => ['sometimes', 'array', 'max:2'],
+            'photos.*' => ['required', 'file', 'mimetypes:image/jpeg,image/png,image/webp', 'max:2048'],
+            'video' => ['sometimes', 'required', 'file', 'mimetypes:video/mp4,video/quicktime', 'max:8192'],
+        ]);
+
+        $files = array_map(fn ($file) => ['image', $file], $request->file('photos', []));
+        if ($request->hasFile('video')) {
+            $files[] = ['video', $request->file('video')];
+        }
+        $stored = [];
+        try {
+            $row = DB::transaction(function () use ($actor, $booking, $data, $files, &$stored) {
+                $row = DB::table('clinic_booking_requests')->where('id', $booking)
+                    ->where('user_id', $actor->id)->lockForUpdate()->first();
+                abort_unless($row, 404);
+                abort_unless($this->completedVisit($booking), 409, 'visit_not_completed');
+                if (DB::table('reviews')->where('booking_id', $booking)->exists()) return $row;
+
+                $media = [];
+                if ($files !== []) {
+                    abort_unless(Schema::hasColumn('reviews', 'media'), 503, 'review_media_migration_required');
+                    $disk = \Illuminate\Support\Facades\Storage::disk('supabase');
+                    foreach ($files as [$type, $file]) {
+                        $path = $file->store('review-media/'.$booking, 'supabase');
+                        abort_unless(is_string($path) && $path !== '', 503, 'review_media_upload_failed');
+                        $stored[] = $path;
+                        $url = $disk->url($path);
+                        abort_unless(parse_url($url, PHP_URL_SCHEME) === 'https', 503, 'review_media_storage_unavailable');
+                        $media[] = ['type' => $type, 'url' => $url];
+                    }
+                }
+                DB::table('reviews')->insert([
+                    'booking_id' => $booking,
+                    'user_id' => $actor->id,
+                    'clinic_id' => $row->clinic_id,
+                    'rating' => (int) $data['rating'],
+                    'comment' => $data['comment'] ?? null,
+                    'is_verified' => true,
+                    ...($media === [] ? [] : ['media' => json_encode($media, JSON_THROW_ON_ERROR)]),
+                    'created_at' => now(),
+                    'updated_at' => now(),
+                ]);
+                BookingFlow::event($row, (int) $actor->id, 'visit_review_submitted', 'visit_review_'.$booking);
+
+                return $row;
+            }, $files === [] ? 3 : 1);
+        } catch (\Throwable $error) {
+            foreach ($stored as $path) {
+                try {
+                    \Illuminate\Support\Facades\Storage::disk('supabase')->delete($path);
+                } catch (\Throwable $cleanupError) {
+                    report($cleanupError);
+                }
+            }
+            throw $error;
+        }
+
+        return $this->json($this->view($row, 'customer'));
+    }
+
     private function view(object $b,string $role): array {
         $a=BookingFlow::latest((int)$b->id);$state=BookingFlow::status($a);
         $terms=$a?json_decode($a->terms,true,512,JSON_THROW_ON_ERROR):null;
@@ -32,9 +144,16 @@ final class BookingFlowController extends Controller {
         $locked=$order && $order->payment_status!=='unpaid';
         if($order&&\Illuminate\Support\Facades\Schema::hasTable('finance_transfer_evidence'))$locked=$locked||DB::table('finance_transfer_evidence')->where('finance_order_id',$order->id)->exists();
         $closed=in_array($b->status,['cancelled','rejected'],true);
+        $completed=$this->completedVisit((int)$b->id);
+        $reviewEnabled=Schema::hasColumn('reviews','booking_id');
+        $reviewColumns = $role === 'owner' ? ['rating', 'comment'] : ['rating'];
+        if ($role === 'owner' && $reviewEnabled && Schema::hasColumn('reviews', 'media')) {
+            $reviewColumns[] = 'media';
+        }
+        $review=$completed&&$reviewEnabled ? DB::table('reviews')->where('booking_id',$b->id)->first($reviewColumns) : null;
         return [
             'flow_version'=>1,
-            'fee_policy_enabled'=>config('booking_fee.enabled',false)===true,
+            'fee_policy_enabled'=>\App\Support\FinanceRuntimeControl::feeEnabled(),
             'booking'=>['id'=>(int)$b->id,'version'=>(int)$b->version,'status'=>$b->status,'appointment_date'=>$b->appointment_date,'appointment_time'=>$b->appointment_time,'note'=>$b->note,'decision_note'=>$b->decision_note],
             'clinic'=>['id'=>(int)$b->clinic_id,'name'=>$clinic->name],
             'customer'=>['id'=>(int)$b->user_id,'name'=>DB::table('users')->where('id',$b->user_id)->value('name')],
@@ -46,10 +165,17 @@ final class BookingFlowController extends Controller {
             'workflow_status'=>$closed?$b->status:(!$a&&$b->status==='confirmed'?'legacy_confirmation_requires_agreement':$state),
             'clinic_fee'=>$role==='customer'?null:(
                 \App\Support\FixedBookingFee::fromTerms($terms)
-                ?? ($a===null&&config('booking_fee.enabled',false)
+                ?? ($a===null&&\App\Support\FinanceRuntimeControl::feeEnabled()
                     ? \App\Support\FixedBookingFee::quote(BookingFlow::satang($b->quoted_price,'quote'))+['estimate'=>true] : null)),
+            'service_visit'=>[
+                'completed_at'=>$completed?CarbonImmutable::parse($completed->created_at,'UTC')->toIso8601String():null,
+                'rating'=>$review?(int)$review->rating:null,
+                ...($role==='owner' ? ['review_comment'=>$review?->comment, 'review_media'=>json_decode($review->media ?? '[]', true) ?? []] : []),
+            ],
             'payment'=>$payment,
-            'actions'=>['can_propose'=>$role==='clinic'&&!$closed&&!$locked,
+            'actions'=>['can_propose'=>$role==='clinic'&&!$closed&&!$locked&&!$completed,
+                'can_complete_visit'=>$role==='clinic'&&!$completed&&$this->visitCanClose($b,$state),
+                'can_review_visit'=>$role==='customer'&&(bool)$completed&&$reviewEnabled&&!$review,
                 'can_accept'=>$role==='customer'&&!$closed&&$state==='awaiting_customer',
                 'can_decline'=>$role==='customer'&&!$closed&&$state==='awaiting_customer',
                 'can_cancel'=>$role==='customer'&&!$closed&&!$order&&$state!=='accepted'],
@@ -72,12 +198,14 @@ final class BookingFlowController extends Controller {
             'reschedule_terms'=>['required','string','max:3000'],'cancellation_terms'=>['required','string','max:3000'],
             'refund_terms'=>['required','string','max:3000'],'additional_cost_terms'=>['required','string','max:3000'],
         ]);
-        if(config('booking_fee.enabled',false))
+        $feeEnabled = \App\Support\FinanceRuntimeControl::feeEnabled();
+        if($feeEnabled)
             abort_unless($r->input('fee_policy')==='fixed_booking_fee_v1',422,'fee_policy_acknowledgement_required');
-        $row=DB::transaction(function()use($r,$actor,$clinic,$booking,$d){
+        $row=DB::transaction(function()use($r,$actor,$clinic,$booking,$d,$feeEnabled){
             $c=Clinic::whereKey($clinic)->lockForUpdate()->firstOrFail();BookingFlow::user($r,'clinic',$clinic);
             abort_unless($c->is_active,409,'clinic_unavailable');
             $b=DB::table('clinic_booking_requests')->where('id',$booking)->where('clinic_id',$clinic)->lockForUpdate()->first();abort_unless($b,404);
+            abort_if($this->completedVisit($booking),409,'visit_already_completed');
             $order=BookingFlow::mutable($b);$previous=BookingFlow::latest($booking);
             abort_unless((int)$b->version===(int)$d['booking_version']&&(int)($previous->revision??0)===(int)$d['agreement_revision'],409,'booking_changed');
             $total=BookingFlow::satang($d['total'],'total');
@@ -89,7 +217,7 @@ final class BookingFlowController extends Controller {
                 'total_satang'=>$total,'original_satang'=>$original,'discount_satang'=>$discount,'currency'=>'THB','payment_mode'=>'full',
                 'appointment_date'=>$d['appointment_date'],'appointment_time'=>$d['appointment_time'],'duration_minutes'=>(int)$d['duration_minutes'],
                 'reschedule_terms'=>$d['reschedule_terms'],'cancellation_terms'=>$d['cancellation_terms'],'refund_terms'=>$d['refund_terms'],'additional_cost_terms'=>$d['additional_cost_terms']];
-            if(config('booking_fee.enabled',false))
+            if($feeEnabled)
                 $terms['clinic_fee']=\App\Support\FixedBookingFee::quote($total);
             BookingFlow::checkTime($c,$terms,$booking,false);
             $expiry=CarbonImmutable::parse($d['expires_at'])->utc();
@@ -160,9 +288,9 @@ final class BookingFlowController extends Controller {
         if($role==='customer')$query->where('b.user_id',$user);
         if($role==='clinic')$query->where('b.clinic_id',$clinic)->whereExists(function($q)use($user){$q->selectRaw('1')->from('clinic_user')->whereColumn('clinic_user.clinic_id','b.clinic_id')->where('clinic_user.user_id',$user)->where('clinic_user.is_active',true);});
         $allowed=match($role){
-            'customer'=>['terms_offered','terms_accepted','booking_rejected','booking_cancelled','order_created','order_repriced_after_agreement','transfer_evidence_submitted','bank_credit_manually_verified','transfer_evidence_rejected','gateway_payment_captured','gateway_payment_review','gateway_funds_available'],
-            'clinic'=>['receipt_issued','terms_offered','clinic_transfer_recorded','clinic_transfer_received','booking_requested','terms_accepted','terms_declined','booking_cancelled','transfer_evidence_submitted','bank_credit_manually_verified','transfer_evidence_rejected','gateway_payment_captured','gateway_payment_review','gateway_funds_available'],
-            default=>['clinic_transfer_recorded','clinic_transfer_received','booking_cancelled','terms_accepted','order_created','order_repriced_after_agreement','transfer_evidence_submitted','bank_credit_manually_verified','transfer_evidence_rejected','gateway_payment_captured','gateway_payment_review','gateway_funds_available'],
+            'customer'=>['clinic_booking_requested','visit_completed','visit_review_submitted','terms_offered','terms_accepted','booking_rejected','booking_cancelled','order_created','order_repriced_after_agreement','transfer_evidence_submitted','bank_credit_manually_verified','transfer_evidence_rejected','gateway_payment_captured','gateway_payment_review','gateway_funds_available'],
+            'clinic'=>['visit_completed','visit_review_submitted','receipt_issued','terms_offered','clinic_transfer_recorded','clinic_transfer_received','booking_requested','terms_accepted','terms_declined','booking_cancelled','transfer_evidence_submitted','bank_credit_manually_verified','transfer_evidence_rejected','gateway_payment_captured','gateway_payment_review','gateway_funds_available'],
+            default=>['visit_completed','visit_review_submitted','clinic_transfer_recorded','clinic_transfer_received','booking_cancelled','terms_accepted','order_created','order_repriced_after_agreement','transfer_evidence_submitted','bank_credit_manually_verified','transfer_evidence_rejected','gateway_payment_captured','gateway_payment_review','gateway_funds_available'],
         };
         return $query->whereIn('event.kind',$allowed);
     }
@@ -193,6 +321,47 @@ final class BookingFlowController extends Controller {
         });
         return $this->json(['event_key'=>$event,'read'=>true,'financial_records_changed'=>false]);
     }
+    public function customerArchive(Request $request, int $booking)
+    {
+        $user = BookingFlow::user($request, 'customer');
+        $this->keys($request, ['archived']);
+        $data = $request->validate(['archived' => ['required', 'boolean']]);
+        abort_unless(Schema::hasColumn('clinic_booking_requests', 'customer_archived_at'), 503, 'booking_archive_not_ready');
+        $scope = DB::table('clinic_booking_requests')->where('id', $booking)->where('user_id', $user->id);
+        abort_unless((clone $scope)->exists(), 404);
+        $scope->update(['customer_archived_at' => $data['archived'] ? now()->utc() : null]);
+
+        return $this->json(['booking_id' => $booking, 'archived' => (bool) $data['archived']]);
+    }
+
+    public function customerReadAll(Request $request)
+    {
+        $user = BookingFlow::user($request, 'customer');
+        $this->ready();
+        $this->keys($request, []);
+        $events = $this->eventsQuery('customer', $user->id, null);
+        $now = now()->utc();
+        DB::transaction(function () use ($events, $user, $now) {
+            $flow = (clone $events)->select('event.event_key')
+                ->selectRaw('? as user_id, ? as read_at', [$user->id, $now]);
+            DB::table('booking_flow_reads')->insertOrIgnoreUsing(['event_key','user_id','read_at'], $flow);
+            if (Schema::hasTable('finance_activity_reads')) {
+                $finance = (clone $events)
+                    ->whereIn('event.kind', [
+                        'order_created','order_repriced_after_agreement','transfer_evidence_submitted',
+                        'bank_credit_manually_verified','transfer_evidence_rejected','gateway_payment_captured',
+                        'gateway_payment_review','gateway_funds_available',
+                    ])
+                    ->whereRaw("substr(event.event_key, 1, 8) = 'finance_'")
+                    ->selectRaw('CAST(substr(event.event_key, 9) AS BIGINT) as event_id, ? as user_id, ? as read_at',
+                        [$user->id, $now]);
+                DB::table('finance_activity_reads')->insertOrIgnoreUsing(['event_id','user_id','read_at'], $finance);
+            }
+        });
+
+        return $this->json(['read' => true, 'financial_records_changed' => false]);
+    }
+
     public function customerEvents(Request $r){return $this->events($r,'customer');}
     public function clinicEvents(Request $r,int $clinic){return $this->events($r,'clinic',$clinic);}
     public function ownerEvents(Request $r){return $this->events($r,'owner');}

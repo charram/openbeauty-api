@@ -9,3 +9,7 @@ Artisan::command('inspire', function () {
 
 \Illuminate\Support\Facades\Schedule::command('payments:reconcile --limit=50')
  ->everyMinute()->withoutOverlapping(10)->when(fn()=>\App\Support\GatewayPayments::enabled());
+
+\Illuminate\Support\Facades\Schedule::command('clinic:deliver-push')
+    ->everyMinute()->withoutOverlapping(10)
+    ->when(fn () => config('clinic_push.enabled') === true);

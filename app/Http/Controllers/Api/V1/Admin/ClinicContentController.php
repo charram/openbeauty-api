@@ -5,8 +5,10 @@ namespace App\Http\Controllers\Api\V1\Admin;
 use App\Http\Controllers\Controller;
 use App\Models\Clinic;
 use App\Support\ClinicPresentation;
+use App\Support\ClinicCatalogModeration;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Validation\ValidationException;
 
@@ -93,6 +95,7 @@ class ClinicContentController extends Controller
         abort_if(trim($fields['name']) === '',422,'Clinic name is required.');
         $metadata = validator($payload, [
             'settings'=>['sometimes','array'], 'settings.name_en'=>['nullable','string','max:255'],
+            'settings.business_type'=>['nullable','string','max:180'],
             'branch'=>['sometimes','array'], 'branch.name'=>['nullable','string','max:255'],
             'branch.name_en'=>['nullable','string','max:255'], 'branch.address'=>['nullable','string','max:5000'],
             'branch.email'=>['nullable','email','max:255'],
@@ -209,12 +212,27 @@ class ClinicContentController extends Controller
             DB::transaction(function () use ($clinic,$fields,$content,$logo,$cover,$validated,$metadata) {
                 $row = Clinic::whereKey($clinic->id)->lockForUpdate()->firstOrFail();
                 abort_if((int) $row->content_version !== (int) $validated['version'],409,'Clinic changed. Reload before saving.');
+                $previous = $this->content($row);
+                if (Schema::hasTable('clinic_reference_options')) {
+                    foreach ([
+                        'country' => ['clinic.country', $fields['country'] ?? null, $row->country],
+                        'clinic_type' => ['settings.business_type', $content['settings']['business_type'] ?? null,
+                            $previous['settings']['business_type'] ?? null],
+                    ] as $kind => [$key, $selected, $current]) {
+                        if ($selected === null || trim($selected) === $current) continue;
+                        if (DB::table('clinic_reference_options')->where('kind', $kind)
+                            ->where('value', trim($selected))->where('is_active', false)->exists()) {
+                            throw ValidationException::withMessages([$key => 'clinic_reference_inactive']);
+                        }
+                    }
+                }
                 foreach ($fields as $key=>$value) $row->{$key} = is_string($value) ? trim($value) : $value;
                 if ($metadata['remove_logo'] ?? false) $row->logo = null;
                 if ($metadata['remove_cover'] ?? false) $row->cover_image = null;
                 if ($logo) $row->logo = $logo;
                 if ($cover) $row->cover_image = $cover;
-                $row->upload_content = json_encode($content,JSON_UNESCAPED_UNICODE);
+                $moderated = ClinicCatalogModeration::prepare($content, $previous);
+                $row->upload_content = json_encode($moderated, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
                 $row->content_version = (int) $row->content_version+1;
                 $row->save();
             });

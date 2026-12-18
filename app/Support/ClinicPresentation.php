@@ -13,14 +13,20 @@ final class ClinicPresentation
     {
         $content = is_array($raw) ? $raw : (json_decode($raw ?? '{}',true) ?: []);
         if (!is_array($content)) $content = [];
+        $services = array_values(array_filter(ClinicCatalogModeration::items($content, 'services'),
+            [ClinicCatalogModeration::class, 'isPublic']));
+        $liveServiceIds = array_map('strval', array_column($services, 'id'));
+        $content['services'] = array_map([ClinicCatalogModeration::class, 'withoutMetadata'], $services);
         $today = now('Asia/Bangkok')->format('Y-m-d');
         foreach (['promotions','packages'] as $kind) {
-            $items = $content['presentation'][$kind] ?? [];
-            $content['presentation'][$kind] = array_values(array_filter($items, static function ($item) use ($today) {
-                return ($item['active'] ?? false) &&
-                    (empty($item['start_date']) || $item['start_date'] <= $today) &&
-                    (empty($item['end_date']) || $item['end_date'] >= $today);
+            $items = ClinicCatalogModeration::items($content, $kind);
+            $visible = array_values(array_filter($items, static function ($item) use ($today, $liveServiceIds) {
+                return ClinicCatalogModeration::isPublic($item) && ($item['active'] ?? false)
+                    && array_diff(array_map('strval', $item['service_ids'] ?? []), $liveServiceIds) === []
+                    && (empty($item['start_date']) || $item['start_date'] <= $today)
+                    && (empty($item['end_date']) || $item['end_date'] >= $today);
             }));
+            $content['presentation'][$kind] = array_map([ClinicCatalogModeration::class, 'withoutMetadata'], $visible);
         }
         return $content;
     }

@@ -152,7 +152,9 @@ public function register(Request $request): JsonResponse
         $emailVerified = !is_null($user->email_verified_at);
         $phoneVerified = !is_null($user->phone_verified_at);
 
-        if (!$emailVerified && !$phoneVerified) {
+        $clinicInvitationAccepted = $user->isClinicAdmin()
+            && !empty($user->getAttributes()['clinic_invite_accepted_at']);
+        if (!$emailVerified && !$phoneVerified && !$clinicInvitationAccepted) {
             return response()->json([
                 'success' => false,
                 'message' => 'Account verification required.',

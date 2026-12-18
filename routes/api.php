@@ -207,6 +207,29 @@ Route::put('v1/admin/clinics/{clinic}/publication', [\App\Http\Controllers\Api\V
     ->middleware(['auth:sanctum', 'throttle:10,1']);
 
 require __DIR__.'/clinic_bookings.php';
+Route::get('v1/clinic-admin-setup', fn () => response()->view('clinic-admin-setup')
+    ->header('Cache-Control', 'no-store')->header('Referrer-Policy', 'no-referrer'))->middleware('throttle:30,1');
+Route::post('v1/clinic-admin-setup', [\App\Http\Controllers\Api\V1\ClinicInvitationController::class, 'accept'])
+    ->middleware('throttle:5,1');
+Route::get('v1/bookings/{booking}/complaint', [\App\Http\Controllers\Api\V1\BookingComplaintController::class, 'customer'])
+    ->whereNumber('booking')->middleware(['auth:sanctum','throttle:60,1']);
+Route::post('v1/bookings/{booking}/complaint', [\App\Http\Controllers\Api\V1\BookingComplaintController::class, 'customer'])
+    ->whereNumber('booking')->middleware(['auth:sanctum','throttle:10,1']);
+Route::middleware(['auth:sanctum','throttle:60,1'])->group(function () {
+    Route::get('v1/clinics/{clinic}/chat', [\App\Http\Controllers\Api\V1\ClinicChatController::class, 'customer'])->whereNumber('clinic');
+    Route::post('v1/clinics/{clinic}/chat', [\App\Http\Controllers\Api\V1\ClinicChatController::class, 'customer'])->whereNumber('clinic')->middleware('throttle:20,1');
+    Route::get('v1/admin/clinics/{clinic}/chat', [\App\Http\Controllers\Api\V1\ClinicChatController::class, 'inbox'])->whereNumber('clinic');
+    Route::get('v1/admin/clinics/{clinic}/chat/{customer}', [\App\Http\Controllers\Api\V1\ClinicChatController::class, 'clinic'])->whereNumber(['clinic','customer']);
+    Route::post('v1/admin/clinics/{clinic}/chat/{customer}', [\App\Http\Controllers\Api\V1\ClinicChatController::class, 'clinic'])->whereNumber(['clinic','customer'])->middleware('throttle:20,1');
+});
+Route::middleware(['auth:sanctum','throttle:20,1'])->group(function () {
+    Route::post('v1/bookings/{booking}/archive', [\App\Http\Controllers\Api\V1\BookingFlowController::class, 'customerArchive'])->whereNumber('booking');
+    Route::post('v1/booking-flow/events/read-all', [\App\Http\Controllers\Api\V1\BookingFlowController::class, 'customerReadAll']);
+});
+Route::get('v1/admin/clinics/{clinic}/members', \App\Http\Controllers\Api\V1\Admin\ClinicMembersController::class)
+    ->whereNumber('clinic')->middleware(['auth:sanctum','throttle:60,1']);
+Route::post('v1/admin/clinics/{clinic}/bookings', [\App\Http\Controllers\Api\V1\ClinicBookingController::class, 'createForClinic'])
+    ->whereNumber('clinic')->middleware(['auth:sanctum','throttle:10,1']);
 
 require __DIR__.'/super_admin.php';
 
@@ -217,3 +240,36 @@ require __DIR__.'/manual_transfers.php';
 require __DIR__.'/payment_gateway.php';
 
 require __DIR__.'/customer_saved_cards.php';
+
+Route::get('v1/clinic-reference-options', [\App\Http\Controllers\Api\V1\SuperAdmin\MasterDataController::class, 'publicReferences'])
+    ->middleware('throttle:60,1');
+Route::get('v1/treatment-categories', [\App\Http\Controllers\Api\V1\SuperAdmin\MasterDataController::class, 'publicIndex'])
+    ->middleware('throttle:60,1');
+Route::get('v1/treatments', \App\Http\Controllers\Api\V1\TreatmentCatalogController::class)->middleware('throttle:60,1');
+
+Route::get('v1/clinics/{clinic}/reviews', [\App\Http\Controllers\Api\V1\ClinicEngagementController::class, 'publicReviews'])
+    ->whereNumber('clinic')->middleware('throttle:60,1');
+
+Route::middleware(['auth:sanctum', 'throttle:60,1'])->group(function () {
+    Route::get('v1/clinic-favorites', [\App\Http\Controllers\Api\V1\ClinicEngagementController::class, 'favoriteIndex']);
+    Route::get('v1/clinics/{clinic}/favorite', [\App\Http\Controllers\Api\V1\ClinicEngagementController::class, 'favorite'])->whereNumber('clinic');
+    Route::put('v1/clinics/{clinic}/favorite', [\App\Http\Controllers\Api\V1\ClinicEngagementController::class, 'saveFavorite'])->whereNumber('clinic');
+    Route::get('v1/admin/clinics/{clinic}/reviews', [\App\Http\Controllers\Api\V1\ClinicEngagementController::class, 'clinicReviews'])->whereNumber('clinic');
+    Route::get('v1/super-admin/clinics/{clinic}/reviews', [\App\Http\Controllers\Api\V1\ClinicEngagementController::class, 'ownerReviews'])->whereNumber('clinic');
+    Route::get('v1/super-admin/reviews', [\App\Http\Controllers\Api\V1\ClinicEngagementController::class, 'ownerReviewIndex']);
+});
+
+Route::middleware(['auth:sanctum', 'throttle:30,1'])->group(function () {
+    Route::get('v1/super-admin/bookings/{booking}/internal-note', [\App\Http\Controllers\Api\V1\BookingOwnerNoteController::class, 'show'])->whereNumber('booking');
+    Route::post('v1/super-admin/bookings/{booking}/internal-note', [\App\Http\Controllers\Api\V1\BookingOwnerNoteController::class, 'store'])->whereNumber('booking');
+});
+
+Route::middleware(['auth:sanctum','throttle:20,1'])->group(function () {
+    Route::post('v1/admin/clinics/{clinic}/booking-flow/{booking}/complete-visit', [\App\Http\Controllers\Api\V1\BookingFlowController::class, 'completeVisit'])->whereNumber(['clinic','booking']);
+    Route::post('v1/booking-flow/{booking}/visit-review', [\App\Http\Controllers\Api\V1\BookingFlowController::class, 'submitVisitReview'])->whereNumber('booking');
+});
+
+Route::middleware(['auth:sanctum','throttle:20,1'])->group(function () {
+    Route::get('v1/admin/clinics/{clinic}/booking-flow/push-settings', [\App\Http\Controllers\Api\V1\ClinicPushController::class, 'settings'])->whereNumber('clinic');
+    Route::post('v1/admin/clinics/{clinic}/booking-flow/push-settings', [\App\Http\Controllers\Api\V1\ClinicPushController::class, 'update'])->whereNumber('clinic');
+});

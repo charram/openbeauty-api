@@ -84,6 +84,10 @@ class SocialAuthController extends Controller
                     return $socialAccount->user;
                 }
 
+                if (!is_string($email) || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+                    throw new \InvalidArgumentException('provider_email_required');
+                }
+
                 // Do not automatically merge accounts by email.
                 // Existing accounts require a separate verified linking flow.
                 if (
@@ -115,6 +119,13 @@ class SocialAuthController extends Controller
                 return $user;
             });
 
+            if (!$user || !$user->isCustomer()) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Customer sign-in required',
+                ], 403);
+            }
+
             $token = $user
                 ->createToken('open-beauty-social')
                 ->plainTextToken;
@@ -138,6 +149,11 @@ class SocialAuthController extends Controller
                 'success' => false,
                 'message' => 'Invalid or expired Firebase token',
             ], 401);
+        } catch (\InvalidArgumentException $e) {
+            return response()->json([
+                'success' => false,
+                'message' => 'The provider must share an email address for new accounts',
+            ], 422);
         } catch (\DomainException $e) {
             return response()->json([
                 'success' => false,
@@ -146,7 +162,6 @@ class SocialAuthController extends Controller
         } catch (\Throwable $e) {
             Log::error('Social login failed', [
                 'exception' => get_class($e),
-                'error' => $e->getMessage(),
             ]);
 
             return response()->json([

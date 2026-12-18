@@ -57,10 +57,28 @@ class ClinicBookingController extends Controller {
  }
  public function store(Request $r){
   abort_unless($r->user()?->isCustomer(),403,'customer_required');
-  $data=$r->validate(['clinic_id'=>['required','integer','exists:clinics,id'],'offer_kind'=>['required','in:services,promotions,packages'],'offer_id'=>['required','string','max:100'],'request_key'=>['required','string','regex:/^[a-zA-Z0-9_-]{1,100}$/'],'appointment_date'=>['required','date_format:Y-m-d'],'appointment_time'=>['required','date_format:H:i'],'note'=>['nullable','string','max:2000']]);
-  $row=DB::transaction(function()use($r,$data){
-   DB::table('users')->where('id',$r->user()->id)->lockForUpdate()->first();
-   $existing=DB::table('clinic_booking_requests')->where('user_id',$r->user()->id)->where('request_key',$data['request_key'])->first();
+  $data=$r->validate(['clinic_id'=>['required','integer','exists:clinics,id'], ...$this->bookingRules()]);
+  return $this->createBooking($data, (int) $r->user()->id, (int) $r->user()->id);
+ }
+ private function bookingRules(): array {
+  return ['offer_kind'=>['required','in:services,promotions,packages'],'offer_id'=>['required','string','max:100'],'request_key'=>['required','string','regex:/^[a-zA-Z0-9_-]{1,100}$/'],'appointment_date'=>['required','date_format:Y-m-d'],'appointment_time'=>['required','date_format:H:i'],'note'=>['nullable','string','max:2000']];
+ }
+ public function createForClinic(Request $r,Clinic $clinic) {
+  $actor=BookingFlow::user($r,'clinic',(int)$clinic->id);
+  $data=$r->validate(['customer_id'=>['required','integer','min:1'], ...$this->bookingRules()]);
+  $data['clinic_id']=(int)$clinic->id;
+  return $this->createBooking($data,(int)$data['customer_id'],(int)$actor->id,$r);
+ }
+ private function createBooking(array $data,int $customerId,int $actorId,?Request $adminRequest=null) {
+  $row=DB::transaction(function()use($data,$customerId,$actorId,$adminRequest){
+   $customer=DB::table('users')->where('id',$customerId)->lockForUpdate()->first();
+   abort_unless($customer && $customer->role==='customer',404,'customer_unavailable');
+   if($adminRequest!==null){
+    BookingFlow::user($adminRequest,'clinic',(int)$data['clinic_id']);
+    abort_unless(DB::table('clinic_booking_requests')->where('clinic_id',$data['clinic_id'])
+     ->where('user_id',$customerId)->exists(),404,'customer_unavailable');
+   }
+   $existing=DB::table('clinic_booking_requests')->where('user_id',$customerId)->where('request_key',$data['request_key'])->first();
    if($existing){
     foreach(['clinic_id','offer_kind','offer_id','appointment_date'] as $key){abort_if((string)$existing->$key!==(string)$data[$key],409,'request_key_conflict');}
     abort_if(substr($existing->appointment_time,0,5)!==$data['appointment_time'],409,'request_key_conflict');return $existing;
@@ -68,11 +86,18 @@ class ClinicBookingController extends Controller {
    $clinic=Clinic::whereKey($data['clinic_id'])->lockForUpdate()->firstOrFail();
    [$offer,$duration]=$this->resolve($clinic,$data['offer_kind'],$data['offer_id']);
    $this->timeValid($clinic,$data,$duration,$offer['end_date']??null);
-   $same=DB::table('clinic_booking_requests')->where('user_id',$r->user()->id)->where('clinic_id',$clinic->id)->where('offer_kind',$data['offer_kind'])->where('offer_id',$data['offer_id'])->where('appointment_date',$data['appointment_date'])->where('appointment_time',$data['appointment_time'].':00')->first();
+   $same=DB::table('clinic_booking_requests')->where('user_id',$customerId)->where('clinic_id',$clinic->id)->where('offer_kind',$data['offer_kind'])->where('offer_id',$data['offer_id'])->where('appointment_date',$data['appointment_date'])->where('appointment_time',$data['appointment_time'].':00')->first();
    if($same){return $same;}
-   $id=DB::table('clinic_booking_requests')->insertGetId(['user_id'=>$r->user()->id,'clinic_id'=>$clinic->id,'request_key'=>$data['request_key'],'offer_kind'=>$data['offer_kind'],'offer_id'=>$offer['id'],'offer_name'=>$offer['name'],'quoted_price'=>$offer['price'],'duration_minutes'=>$duration,'appointment_date'=>$data['appointment_date'],'appointment_time'=>$data['appointment_time'].':00','note'=>$data['note']??null,'status'=>'pending','version'=>0,'created_at'=>now(),'updated_at'=>now()]);
+   if (\Illuminate\Support\Facades\Schema::hasTable('platform_booking_control')) {
+    $control = DB::table('platform_booking_control')->where('id', 1)->sharedLock()->first();
+    abort_if((bool) ($control?->paused ?? false), 503, 'new_bookings_paused');
+   }
+   $id=DB::table('clinic_booking_requests')->insertGetId(['user_id'=>$customerId,'clinic_id'=>$clinic->id,'request_key'=>$data['request_key'],'offer_kind'=>$data['offer_kind'],'offer_id'=>$offer['id'],'offer_name'=>$offer['name'],'quoted_price'=>$offer['price'],'duration_minutes'=>$duration,'appointment_date'=>$data['appointment_date'],'appointment_time'=>$data['appointment_time'].':00','note'=>$data['note']??null,'status'=>'pending','version'=>0,'created_at'=>now(),'updated_at'=>now()]);
    $saved=DB::table('clinic_booking_requests')->where('id',$id)->first();
-   BookingFlow::requested($saved,(int)$r->user()->id,$offer);
+   BookingFlow::requested($saved,$actorId,$offer);
+   if($adminRequest!==null && BookingFlow::enabled()){
+    BookingFlow::event($saved,$actorId,'clinic_booking_requested','clinic_request_'.$saved->id);
+   }
    return $saved;
   });
   return response()->json(['success'=>true,'data'=>$row],201);

@@ -109,7 +109,10 @@ final class ClinicEngagementController extends Controller
     {
         BookingFlow::user($request, 'owner');
 
-        return $this->readReviews($request, null, false);
+        $filters = $request->validate(['clinic_id' => ['sometimes', 'integer', 'min:1']]);
+        $clinic = isset($filters['clinic_id']) ? (int) $filters['clinic_id'] : null;
+
+        return $this->readReviews($request, $clinic, false, includeClinic: true);
     }
 
     public function moderateReview(Request $request, int $review): JsonResponse
@@ -133,7 +136,7 @@ final class ClinicEngagementController extends Controller
         return $this->response(['id' => $review, 'hidden' => $hidden]);
     }
 
-    private function readReviews(Request $request, ?int $clinic, bool $verifiedOnly): JsonResponse
+    private function readReviews(Request $request, ?int $clinic, bool $verifiedOnly, bool $includeClinic = false): JsonResponse
     {
         abort_unless(Schema::hasTable('reviews'), 503, 'reviews_unavailable');
         $input = $request->validate(['page' => ['sometimes', 'integer', 'min:1']]);
@@ -151,7 +154,7 @@ final class ClinicEngagementController extends Controller
             ->orderByDesc('id')
             ->paginate(20, $columns, 'page', $input['page'] ?? 1);
 
-        $clinicNames = $clinic === null
+        $clinicNames = $includeClinic || $clinic === null
             ? Clinic::whereIn('id', $rows->getCollection()->pluck('clinic_id')->unique())->pluck('name', 'id')
             : collect();
 
@@ -160,7 +163,7 @@ final class ClinicEngagementController extends Controller
             'moderation_available' => $canModerate,
             'reviews' => $rows->getCollection()->map(fn ($row) => [
                 'id' => (int) $row->id,
-                ...($clinic === null ? ['clinic_id' => (int) $row->clinic_id, 'clinic_name' => $clinicNames->get($row->clinic_id)] : []),
+                ...(($includeClinic || $clinic === null) ? ['clinic_id' => (int) $row->clinic_id, 'clinic_name' => $clinicNames->get($row->clinic_id)] : []),
                 'rating' => (int) $row->rating,
                 'hidden' => ($row->moderation_hidden_at ?? null) !== null,
                 'comment' => $row->comment,

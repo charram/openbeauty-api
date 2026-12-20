@@ -20,4 +20,5 @@ Route::middleware(['auth:sanctum', \App\Http\Middleware\RequireSuperAdminOwner::
     ->prefix('v1/super-admin/notification-center')->group(function () {
         Route::get('/', [\App\Http\Controllers\Api\V1\SuperAdmin\NotificationCenterController::class, 'index']);
         Route::post('{event}/read', [\App\Http\Controllers\Api\V1\SuperAdmin\NotificationCenterController::class, 'read'])->whereNumber('event');
+        Route::post('{event}/dismiss', [\App\Http\Controllers\Api\V1\SuperAdmin\NotificationCenterController::class, 'dismiss'])->whereNumber('event');
     });

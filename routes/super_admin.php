@@ -39,6 +39,7 @@ Route::prefix('v1/super-admin')
         Route::post('master-data/references/{kind}', [\App\Http\Controllers\Api\V1\SuperAdmin\MasterDataController::class, 'saveReference'])
             ->whereIn('kind', ['country', 'clinic_type'])->middleware('throttle:20,1');
         Route::get('overview', [PlatformController::class, 'overview']);
+        Route::get('role-access', [\App\Http\Controllers\Api\V1\SuperAdmin\OperationalConsoleController::class, 'roleAccess']);
         Route::get('users', [\App\Http\Controllers\Api\V1\SuperAdmin\OperationalConsoleController::class, 'users']);
         Route::get('users/{user}/clinic-access', [\App\Http\Controllers\Api\V1\SuperAdmin\ClinicAccessController::class, 'index'])->whereNumber('user');
         Route::post('users/{user}/clinic-access/{clinic}', [\App\Http\Controllers\Api\V1\SuperAdmin\ClinicAccessController::class, 'update'])

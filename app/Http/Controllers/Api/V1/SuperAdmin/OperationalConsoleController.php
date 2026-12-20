@@ -14,6 +14,31 @@ use Illuminate\Support\Facades\Schema;
 
 final class OperationalConsoleController extends Controller
 {
+    public function roleAccess(Request $request): JsonResponse
+    {
+        BookingFlow::user($request, 'owner');
+
+        $scopes = [
+            'customer' => 'own_bookings',
+            'clinic_admin' => 'active_clinic_membership',
+            'super_admin' => 'platform_owner_only',
+        ];
+        $counts = User::query()->whereIn('role', array_keys($scopes))
+            ->selectRaw('role, count(*) as total')->groupBy('role')->pluck('total', 'role');
+
+        $roles = [];
+        foreach ($scopes as $role => $scope) {
+            $roles[] = [
+                'role' => $role,
+                'booking_scope' => $scope,
+                'accounts' => (int) ($counts[$role] ?? 0),
+                'super_admin_access' => $role === 'super_admin' ? 'owner_only' : 'denied',
+            ];
+        }
+
+        return $this->respond(['roles' => $roles]);
+    }
+
     public function users(Request $request): JsonResponse
     {
         $input = $request->validate([

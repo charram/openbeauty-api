@@ -88,12 +88,30 @@ class FinanceController extends Controller
             'page' => ['nullable', 'integer', 'min:1'], 'per_page' => ['nullable', 'integer', 'min:1', 'max:50'],
             'clinic_id' => ['nullable', 'integer', 'exists:clinics,id'],
             'q' => ['nullable', 'string', 'max:100'],
+            'needs_review' => ['sometimes', 'boolean'],
             'status' => ['nullable', 'in:all,unpaid,pending,paid,failed,refunded'],
             'from' => ['nullable', 'required_with:to', 'date_format:Y-m-d'],
             'to' => ['nullable', 'required_with:from', 'date_format:Y-m-d', 'after_or_equal:from'],
         ]);
         $query = DB::table('finance_orders')->leftJoin('clinics', 'clinics.id', '=', 'finance_orders.clinic_id')
             ->select('finance_orders.*', 'clinics.name as clinic_name');
+        $needsReview = (bool) ($data['needs_review'] ?? false);
+        if ($needsReview) {
+            abort_unless(Schema::hasTable('finance_gateway_receipts')
+                && Schema::hasTable('payment_gateway_sessions'), 503, 'gateway_review_not_ready');
+            $query->where(function ($scope) {
+                $scope->whereExists(function ($receipts) {
+                    $receipts->selectRaw('1')->from('finance_gateway_receipts as receipt')
+                        ->whereColumn('receipt.finance_order_id', 'finance_orders.id')
+                        ->where('receipt.status', 'needs_review');
+                })->orWhereExists(function ($sessions) {
+                    $sessions->selectRaw('1')->from('payment_gateway_sessions as gateway_session')
+                        ->whereColumn('gateway_session.finance_order_id', 'finance_orders.id')
+                        ->where('gateway_session.mode', 'live')
+                        ->where('gateway_session.state', 'needs_review');
+                });
+            });
+        }
         if (isset($data['clinic_id'])) { $query->where('finance_orders.clinic_id', $data['clinic_id']); }
         if (($data['status'] ?? 'all') !== 'all') { $query->where('finance_orders.payment_status', $data['status']); }
         if (isset($data['from'], $data['to'])) {
@@ -111,7 +129,7 @@ class FinanceController extends Controller
                 default => throw new \RuntimeException('Unsupported finance database'),
             };
             $query->where(function ($q) use ($pattern, $offer) {
-                $q->whereRaw("LOWER(COALESCE(finance_orders.reference, '')) LIKE ? ESCAPE '!'", [$pattern])
+                $q->whereRaw("LOWER(COALESCE(CAST(finance_orders.reference AS text), '')) LIKE ? ESCAPE '!'", [$pattern])
                     ->orWhereRaw("LOWER(COALESCE(clinics.name, '')) LIKE ? ESCAPE '!'", [$pattern])
                     ->orWhereRaw("LOWER(COALESCE($offer, '')) LIKE ? ESCAPE '!'", [$pattern]);
             });
@@ -119,6 +137,7 @@ class FinanceController extends Controller
         $page = $query->orderByDesc('finance_orders.id')->paginate((int) ($data['per_page'] ?? 20));
         return $this->response([
             'orders' => array_map(fn ($row) => $this->row($row), $page->items()),
+            'needs_review' => $needsReview,
             'pagination' => ['current_page' => $page->currentPage(), 'last_page' => $page->lastPage(), 'per_page' => $page->perPage(), 'total' => $page->total()],
         ]);
     }

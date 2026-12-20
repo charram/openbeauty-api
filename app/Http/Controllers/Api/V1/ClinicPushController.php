@@ -22,15 +22,24 @@ final class ClinicPushController extends Controller
 
     public static function providerConfigured(): bool
     {
-        if (config('clinic_push.enabled') !== true ||
-            !is_file((string) config('services.firebase.credentials')) ||
-            !preg_match('/^[A-Za-z0-9_-]{80,150}$/D', (string) config('clinic_push.vapid'))) {
-            return false;
+        return !in_array(false, self::providerChecks(), true);
+    }
+
+    public static function providerChecks(): array
+    {
+        $firebase = config('clinic_push.firebase', []);
+        $webConfigured = true;
+        foreach (['apiKey', 'projectId', 'messagingSenderId', 'appId'] as $key) {
+            $value = $firebase[$key] ?? null;
+            $webConfigured = $webConfigured && is_string($value) && trim($value) !== '';
         }
-        foreach (config('clinic_push.firebase', []) as $value) {
-            if (!is_string($value) || trim($value) === '') return false;
-        }
-        return Schema::hasTable('clinic_push_subscriptions');
+        return [
+            'enabled' => config('clinic_push.enabled') === true,
+            'service_account_file' => is_file((string) config('services.firebase.credentials')),
+            'vapid_format' => preg_match('/^[A-Za-z0-9_-]{80,150}$/D', (string) config('clinic_push.vapid')) === 1,
+            'firebase_web_config' => $webConfigured,
+            'subscriptions_table' => Schema::hasTable('clinic_push_subscriptions'),
+        ];
     }
 
     private function result(array $data): JsonResponse

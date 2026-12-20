@@ -3,8 +3,8 @@
 namespace App\Console\Commands;
 
 use App\Http\Controllers\Api\V1\ClinicPushController;
-use App\Models\User;
 use App\Support\ClinicPushControl;
+use App\Support\ClinicPushRecipients;
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
@@ -68,16 +68,11 @@ final class DeliverClinicPush extends Command
 
     private function authorized(object $device): bool
     {
-        $session = DB::table('personal_access_tokens')->where('id', $device->session_id)
-            ->where('tokenable_type', (new User())->getMorphClass())
-            ->where('tokenable_id', $device->user_id)
-            ->where(fn ($q) => $q->whereNull('expires_at')->orWhere('expires_at', '>', now()));
-        if ($expiration = config('sanctum.expiration')) {
-            $session->where('created_at', '>', now()->subMinutes((int) $expiration));
-        }
-        return $session->exists() && DB::table('clinic_user as m')
-            ->join('users as u','u.id','=','m.user_id')
-            ->where('u.role','clinic_admin')->where('m.user_id',$device->user_id)
-            ->where('m.clinic_id',$device->clinic_id)->where('m.is_active',true)->exists();
+        return ClinicPushRecipients::eligible()
+            ->where('id', $device->id)
+            ->where('session_id', $device->session_id)
+            ->where('clinic_id', $device->clinic_id)
+            ->where('user_id', $device->user_id)
+            ->exists();
     }
 }

@@ -48,6 +48,9 @@ Route::prefix('v1/super-admin')
         Route::post('users/{user}/clinic-access/{clinic}', [\App\Http\Controllers\Api\V1\SuperAdmin\ClinicAccessController::class, 'update'])
             ->whereNumber(['user','clinic'])->middleware('throttle:20,1');
         Route::get('audit-events', [\App\Http\Controllers\Api\V1\SuperAdmin\OperationalConsoleController::class, 'audit']);
+        Route::get('runtime-settings/clinic-push/readiness', [\App\Http\Controllers\Api\V1\SuperAdmin\ClinicPushReadinessController::class, 'index']);
+        Route::post('runtime-settings/clinic-push/test/{clinic}', [\App\Http\Controllers\Api\V1\SuperAdmin\ClinicPushReadinessController::class, 'send'])
+            ->whereNumber('clinic')->middleware('throttle:3,1');
         Route::get('runtime-settings/readiness', [\App\Http\Controllers\Api\V1\SuperAdmin\OperationalConsoleController::class, 'readiness']);
         Route::get('runtime-settings', [\App\Http\Controllers\Api\V1\SuperAdmin\OperationalConsoleController::class, 'settings']);
         Route::post('runtime-settings/finance', [\App\Http\Controllers\Api\V1\SuperAdmin\OperationalConsoleController::class, 'updateFinanceControl'])

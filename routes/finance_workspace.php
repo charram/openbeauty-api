@@ -15,3 +15,9 @@ Route::middleware(['auth:sanctum','throttle:120,1'])->group(function(){
     Route::get('v1/super-admin/finance/activity',[FinanceWorkspaceController::class,'ownerActivity']);
     Route::post('v1/super-admin/finance/activity/{event}/read',[FinanceWorkspaceController::class,'ownerRead'])->whereNumber('event');
 });
+
+Route::middleware(['auth:sanctum', \App\Http\Middleware\RequireSuperAdminOwner::class, 'throttle:120,1'])
+    ->prefix('v1/super-admin/notification-center')->group(function () {
+        Route::get('/', [\App\Http\Controllers\Api\V1\SuperAdmin\NotificationCenterController::class, 'index']);
+        Route::post('{event}/read', [\App\Http\Controllers\Api\V1\SuperAdmin\NotificationCenterController::class, 'read'])->whereNumber('event');
+    });

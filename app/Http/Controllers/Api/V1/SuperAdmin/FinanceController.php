@@ -51,6 +51,8 @@ class FinanceController extends Controller
         $result['pricing_snapshot'] = json_decode($row->pricing_snapshot, true, 512, JSON_THROW_ON_ERROR);
         // No provider has been integrated. A draft is never evidence of paid money.
         $result['payout_approval_available'] = false;
+        $result['clinic_paid_satang'] = isset($row->clinic_paid_satang) ? (int) $row->clinic_paid_satang : null;
+        $result['payment_channel'] = $row->gateway_provider ?? (isset($row->bank_receipt_id) ? 'bank' : null);
         return $result;
     }
 
@@ -89,12 +91,90 @@ class FinanceController extends Controller
             'clinic_id' => ['nullable', 'integer', 'exists:clinics,id'],
             'q' => ['nullable', 'string', 'max:100'],
             'needs_review' => ['sometimes', 'boolean'],
+            'payout_scope' => ['nullable', 'in:awaiting,recorded'],
+            'channel' => ['nullable', 'in:all,bank,omise,paypal'],
             'status' => ['nullable', 'in:all,unpaid,pending,paid,failed,refunded'],
             'from' => ['nullable', 'required_with:to', 'date_format:Y-m-d'],
             'to' => ['nullable', 'required_with:from', 'date_format:Y-m-d', 'after_or_equal:from'],
         ]);
         $query = DB::table('finance_orders')->leftJoin('clinics', 'clinics.id', '=', 'finance_orders.clinic_id')
             ->select('finance_orders.*', 'clinics.name as clinic_name');
+        $scope = $data['payout_scope'] ?? null;
+        $channel = $data['channel'] ?? 'all';
+        $payoutsReady = Schema::hasTable('finance_manual_clinic_payouts');
+        $gatewayReady = Schema::hasTable('finance_gateway_receipts');
+        $bankReady = Schema::hasTable('finance_bank_receipts');
+        if ($payoutsReady) {
+            $query->leftJoin('finance_manual_clinic_payouts as payout', function ($join) {
+                $join->on('payout.finance_order_id', '=', 'finance_orders.id')
+                    ->on('payout.clinic_id', '=', 'finance_orders.clinic_id');
+            })->addSelect('payout.status as clinic_payout_status', 'payout.amount_satang as clinic_paid_satang');
+        } elseif ($scope !== null) {
+            abort(503, 'manual_payout_schema_required');
+        }
+        if ($gatewayReady) {
+            $query->leftJoin('finance_gateway_receipts as gateway_receipt', 'gateway_receipt.finance_order_id', '=', 'finance_orders.id')
+                ->addSelect('gateway_receipt.provider as gateway_provider');
+        }
+        if ($bankReady) {
+            $query->leftJoin('finance_bank_receipts as bank_receipt', 'bank_receipt.finance_order_id', '=', 'finance_orders.id')
+                ->addSelect('bank_receipt.id as bank_receipt_id');
+        }
+        if ($channel === 'bank') {
+            abort_unless($bankReady, 503, 'bank_receipts_not_ready');
+            $query->whereNotNull('bank_receipt.id');
+        } elseif ($channel !== 'all') {
+            abort_unless($gatewayReady, 503, 'gateway_receipts_not_ready');
+            $query->where('gateway_receipt.provider', $channel);
+        }
+        if ($scope === 'recorded') {
+            $query->whereIn('payout.status', ['transfer_recorded', 'clinic_confirmed_received']);
+        }
+        if ($scope === 'awaiting') {
+            abort_unless($bankReady && $gatewayReady
+                && Schema::hasTable('finance_transfer_evidence')
+                && Schema::hasTable('clinic_payout_accounts'), 503, 'payout_queue_not_ready');
+            $query->join('clinic_booking_requests as booking', function ($join) {
+                $join->on('booking.id', '=', 'finance_orders.booking_id')
+                    ->on('booking.clinic_id', '=', 'finance_orders.clinic_id')
+                    ->on('booking.user_id', '=', 'finance_orders.user_id');
+            })->where('booking.status', 'confirmed')
+                ->where('finance_orders.payment_status', 'paid')
+                ->where('finance_orders.currency', 'THB')
+                ->where('finance_orders.amount_satang', '>', 0)
+                ->whereNull('payout.id')
+                ->whereExists(fn ($account) => $account->selectRaw('1')->from('clinic_payout_accounts as account')
+                    ->whereColumn('account.clinic_id', 'finance_orders.clinic_id'))
+                ->where(function ($money) {
+                    $money->where(function ($gateway) {
+                        $gateway->where('gateway_receipt.status', 'captured')
+                            ->whereNotNull('gateway_receipt.settled_at')
+                            ->where('gateway_receipt.currency', 'THB')
+                            ->whereColumn('gateway_receipt.amount_satang', 'finance_orders.amount_satang');
+                    })->orWhere(function ($bank) {
+                        $bank->whereNull('gateway_receipt.id')
+                            ->whereNotNull('bank_receipt.credited_at')
+                            ->whereNotNull('bank_receipt.verified_at')
+                            ->whereColumn('bank_receipt.amount_satang', 'finance_orders.amount_satang')
+                            ->whereExists(function ($proof) {
+                                $proof->selectRaw('1')->from('finance_transfer_evidence as proof')
+                                    ->whereColumn('proof.finance_order_id', 'finance_orders.id')
+                                    ->whereColumn('proof.id', 'bank_receipt.evidence_id')
+                                    ->whereColumn('proof.recipient_fingerprint', 'bank_receipt.account_fingerprint')
+                                    ->where('proof.status', 'approved')
+                                    ->whereNotExists(fn ($newer) => $newer->selectRaw('1')->from('finance_transfer_evidence as newer')
+                                        ->whereColumn('newer.finance_order_id', 'proof.finance_order_id')
+                                        ->whereColumn('newer.id', '>', 'proof.id'));
+                            });
+                    });
+                });
+            if (Schema::hasTable('finance_refund_cases')) {
+                $query->whereNotExists(fn ($refund) => $refund->selectRaw('1')->from('finance_refund_cases as refund')
+                    ->whereColumn('refund.finance_order_id', 'finance_orders.id')
+                    ->whereIn('refund.status', ['requested', 'approved', 'recorded']));
+            }
+        }
+
         $needsReview = (bool) ($data['needs_review'] ?? false);
         if ($needsReview) {
             abort_unless(Schema::hasTable('finance_gateway_receipts')
@@ -138,6 +218,8 @@ class FinanceController extends Controller
         return $this->response([
             'orders' => array_map(fn ($row) => $this->row($row), $page->items()),
             'needs_review' => $needsReview,
+            'payout_scope' => $scope,
+            'channel' => $channel,
             'pagination' => ['current_page' => $page->currentPage(), 'last_page' => $page->lastPage(), 'per_page' => $page->perPage(), 'total' => $page->total()],
         ]);
     }

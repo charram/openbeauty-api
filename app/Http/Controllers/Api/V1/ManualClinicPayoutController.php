@@ -17,6 +17,13 @@ final class ManualClinicPayoutController extends Controller {
     private function ready():void {abort_unless(Schema::hasTable('finance_manual_clinic_payouts'),503,'manual_payout_schema_required');}
     private function json(array $d){return response()->json(['success'=>true,'data'=>$d])->header('Cache-Control','no-store, private');}
     private function keys(Request $r,array $keys):void {if(array_diff(array_keys($r->all()),$keys))throw ValidationException::withMessages(['request'=>'unsupported_fields']);}
+    private function refundBlocksPayout(int $order): bool
+    {
+        return Schema::hasTable('finance_refund_cases')
+            && DB::table('finance_refund_cases')->where('finance_order_id', $order)
+                ->whereIn('status', ['requested', 'approved', 'recorded'])->exists();
+    }
+
     private function projection(int $order):array {
         $s=new FinanceWorkspace();$s->ready();$row=$s->rows()->where('f.id',$order)->first();abort_unless($row,404);
         return $s->present($row,'owner');
@@ -45,7 +52,7 @@ final class ManualClinicPayoutController extends Controller {
         $bank=ClinicPayoutAccounts::privateProfile($record['clinic']['id']);
         return $this->json(['contract_version'=>1,'order_id'=>$order,'clinic_id'=>$record['clinic']['id'],
             'order_version'=>$record['order']['version'],'reference'=>$record['order']['reference'],
-            'eligible'=>$record['payment']['verified']===true&&(($record['gateway_payment']??null)===null||$record['gateway_payment']['settled']===true)&&$record['booking']['status']==='confirmed'&&$bank['configured']&&!$p,
+            'eligible'=>$record['payment']['verified']===true&&(($record['gateway_payment']??null)===null||$record['gateway_payment']['settled']===true)&&$record['booking']['status']==='confirmed'&&$bank['configured']&&!$p&&!$this->refundBlocksPayout($order),
             'clinic_fee'=>$record['clinic_fee']??null,'verified_received_satang'=>$record['company_receipt']['amount_satang'],'bank'=>$bank,
             'payout'=>$p?$this->record($p):null,'bank_transfer_initiated'=>false]);
     }
@@ -68,6 +75,7 @@ final class ManualClinicPayoutController extends Controller {
             $booking=DB::table('clinic_booking_requests')->where('id',$hint->booking_id)->lockForUpdate()->first();
             $o=DB::table('finance_orders')->where('id',$order)->lockForUpdate()->first();
             BookingFlow::user($r,'owner');$current=$this->projection($order);
+            abort_if($this->refundBlocksPayout($order), 409, 'refund_case_blocks_clinic_payout');
             abort_unless($booking&&$current['payment']['verified']===true&&$booking->status==='confirmed',409,'verified_company_credit_required');
             abort_unless((int)$o->version===(int)$d['order_version'],409,'order_changed');
             abort_if(DB::table('finance_manual_clinic_payouts')->where('finance_order_id',$order)->exists(),409,'payout_already_recorded_do_not_transfer_again');

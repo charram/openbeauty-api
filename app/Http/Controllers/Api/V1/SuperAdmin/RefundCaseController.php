@@ -84,6 +84,11 @@ final class RefundCaseController extends Controller
         try {
             DB::transaction(function () use ($input, $case, $actor) {
                 $query = DB::table('finance_refund_cases')->where('id', $case);
+                $hint = (clone $query)->first(['finance_order_id']);
+                abort_unless($hint, 404);
+                // Serialize finance decisions with the manual clinic payout writer.
+                $order = DB::table('finance_orders')->where('id', $hint->finance_order_id)->lockForUpdate()->first();
+                abort_unless($order, 404);
                 $row = (clone $query)->lockForUpdate()->first();
                 abort_unless($row, 404);
                 $status = $input['status'];
@@ -94,6 +99,13 @@ final class RefundCaseController extends Controller
                 }
                 $from = $status === 'recorded' ? 'approved' : 'requested';
                 abort_unless($row->status === $from, 409, 'refund_case_status_changed');
+                if ($status === 'approved') {
+                    abort_unless($order->payment_status === 'paid', 409, 'paid_order_required');
+                    $hasPayout = Schema::hasTable('finance_manual_clinic_payouts')
+                        && DB::table('finance_manual_clinic_payouts')
+                            ->where('finance_order_id', $order->id)->exists();
+                    abort_if($hasPayout, 409, 'recorded_payout_requires_refund_reconciliation');
+                }
                 $query->update([
                     'status' => $status, 'decision_note' => $note, 'refund_reference' => $reference,
                     'updated_at' => now()->utc(),

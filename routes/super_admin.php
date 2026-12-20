@@ -23,6 +23,9 @@ Route::prefix('v1/super-admin')
             ->whereNumber('review')->middleware('throttle:20,1');
         Route::get('complaints', [\App\Http\Controllers\Api\V1\BookingComplaintController::class, 'index']);
         Route::post('complaints/{complaint}', [\App\Http\Controllers\Api\V1\BookingComplaintController::class, 'update'])->whereNumber('complaint')->middleware('throttle:20,1');
+        Route::get('finance/refund-cases', [\App\Http\Controllers\Api\V1\SuperAdmin\RefundCaseController::class, 'index']);
+        Route::post('finance/refund-cases', [\App\Http\Controllers\Api\V1\SuperAdmin\RefundCaseController::class, 'store'])->middleware('throttle:20,1');
+        Route::post('finance/refund-cases/{case}', [\App\Http\Controllers\Api\V1\SuperAdmin\RefundCaseController::class, 'transition'])->whereNumber('case')->middleware('throttle:20,1');
         Route::get('finance/report', \App\Http\Controllers\Api\V1\SuperAdmin\FinanceReportController::class);
         Route::get('finance/overview', [\App\Http\Controllers\Api\V1\SuperAdmin\FinanceController::class, 'overview']);
         Route::get('finance/orders', [\App\Http\Controllers\Api\V1\SuperAdmin\FinanceController::class, 'index']);

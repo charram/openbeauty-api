@@ -147,6 +147,16 @@ final class ClinicEngagementController extends Controller
         $canModerate = Schema::hasColumn('reviews', 'moderation_hidden_at');
         if ($canModerate) $columns[] = 'moderation_hidden_at';
         $rows = DB::table('reviews')
+            ->when(Schema::hasColumn('reviews', 'booking_id'), function ($query) {
+                $query->where(function ($scope) {
+                    $scope->whereNull('reviews.booking_id')->orWhereExists(function ($booking) {
+                        $booking->selectRaw('1')->from('clinic_booking_requests as visit')
+                            ->whereColumn('visit.id', 'reviews.booking_id')
+                            ->whereColumn('visit.clinic_id', 'reviews.clinic_id')
+                            ->whereColumn('visit.user_id', 'reviews.user_id');
+                    });
+                });
+            })
             ->when($verifiedOnly && $canModerate, fn ($query) => $query->whereNull('moderation_hidden_at'))
             ->when($clinic !== null, fn ($query) => $query->where('clinic_id', $clinic))
             ->whereBetween('rating', [1, 5])
@@ -163,7 +173,8 @@ final class ClinicEngagementController extends Controller
             'moderation_available' => $canModerate,
             'reviews' => $rows->getCollection()->map(fn ($row) => [
                 'id' => (int) $row->id,
-                ...(($includeClinic || $clinic === null) ? ['clinic_id' => (int) $row->clinic_id, 'clinic_name' => $clinicNames->get($row->clinic_id)] : []),
+                'clinic_id' => (int) $row->clinic_id,
+                ...(($includeClinic || $clinic === null) ? ['clinic_name' => $clinicNames->get($row->clinic_id)] : []),
                 'rating' => (int) $row->rating,
                 'hidden' => ($row->moderation_hidden_at ?? null) !== null,
                 'comment' => $row->comment,

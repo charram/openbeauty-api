@@ -90,7 +90,16 @@ final class BookingFlowController extends Controller {
                     ->where('user_id', $actor->id)->lockForUpdate()->first();
                 abort_unless($row, 404);
                 abort_unless($this->completedVisit($booking), 409, 'visit_not_completed');
-                if (DB::table('reviews')->where('booking_id', $booking)->exists()) return $row;
+                $existing = DB::table('reviews')->where('booking_id', $booking)->first();
+                if ($existing !== null) {
+                    abort_unless(
+                        (int) $existing->user_id === (int) $row->user_id
+                        && (int) $existing->clinic_id === (int) $row->clinic_id,
+                        409,
+                        'visit_review_scope_mismatch'
+                    );
+                    return $row;
+                }
 
                 $media = [];
                 if ($files !== []) {
@@ -150,7 +159,7 @@ final class BookingFlowController extends Controller {
         if ($role === 'owner' && $reviewEnabled && Schema::hasColumn('reviews', 'media')) {
             $reviewColumns[] = 'media';
         }
-        $review=$completed&&$reviewEnabled ? DB::table('reviews')->where('booking_id',$b->id)->first($reviewColumns) : null;
+        $review=$completed&&$reviewEnabled ? DB::table('reviews')->where('booking_id',$b->id)->where('clinic_id',$b->clinic_id)->where('user_id',$b->user_id)->first($reviewColumns) : null;
         return [
             'flow_version'=>1,
             'fee_policy_enabled'=>\App\Support\FinanceRuntimeControl::feeEnabled(),

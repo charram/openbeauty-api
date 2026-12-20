@@ -14,6 +14,7 @@ Route::middleware(['auth:sanctum','throttle:120,1'])->group(function(){
     Route::get('v1/admin/clinics/{clinic}/finance/dashboard',[\App\Http\Controllers\Api\V1\ClinicFinanceDashboardController::class,'show'])->whereNumber('clinic');
     Route::get('v1/super-admin/booking-flow/receipt-issuer',[Flow::class,'issuerShow']);
     Route::post('v1/super-admin/booking-flow/receipt-issuer',[Flow::class,'issuer'])->middleware('throttle:10,1');
+    Route::post('v1/super-admin/booking-flow/events/{event}/dismiss', [Flow::class, 'ownerDismiss'])->where('event', '[a-zA-Z0-9_]+');
     foreach (['customer'=>'v1','clinic'=>'v1/admin/clinics/{clinic}','owner'=>'v1/super-admin'] as $role=>$prefix) {
         Route::get($prefix.'/booking-flow/events',[Flow::class,$role.'Events']);
         Route::post($prefix.'/booking-flow/events/{event}/read',[Flow::class,$role.'Read'])->where('event','[a-zA-Z0-9_]+');

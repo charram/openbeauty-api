@@ -298,6 +298,9 @@ final class BookingFlowController extends Controller {
         $user=BookingFlow::user($r,$role,$clinic);$this->ready();$this->keys($r,['page','unread_only']);
         $d=$r->validate(['page'=>['nullable','integer','min:1'],'unread_only'=>['nullable','boolean']]);
         $q=$this->eventsQuery($role,$user->id,$clinic)->leftJoin('booking_flow_reads as read',function($join)use($user){$join->on('read.event_key','=','event.event_key')->where('read.user_id',$user->id);});
+        if ($role === 'owner' && \Illuminate\Support\Facades\Schema::hasColumn('booking_flow_reads', 'dismissed_at')) {
+            $q->whereNull('read.dismissed_at');
+        }
         $sharedReads=\Illuminate\Support\Facades\Schema::hasTable('finance_activity_reads');
         if($sharedReads)$q->leftJoin('finance_activity_reads as ar',function($join)use($user){$join->whereRaw("('finance_' || ar.event_id) = event.event_key")->where('ar.user_id',$user->id);});
         if($d['unread_only']??false){$q->whereNull('read.id');if($sharedReads)$q->whereNull('ar.id');}
@@ -367,6 +370,21 @@ final class BookingFlowController extends Controller {
     public function ownerEvents(Request $r){return $this->events($r,'owner');}
     public function customerRead(Request $r,string $event){return $this->read($r,'customer',$event);}
     public function clinicRead(Request $r,int $clinic,string $event){return $this->read($r,'clinic',$event,$clinic);}
+    public function ownerDismiss(Request $request, string $event)
+    {
+        $actor = BookingFlow::user($request, 'owner', null);
+        $this->ready();
+        $this->keys($request, []);
+        abort_unless(\Illuminate\Support\Facades\Schema::hasColumn('booking_flow_reads', 'dismissed_at'), 503);
+        abort_unless($this->eventsQuery('owner', $actor->id, null)->where('event.event_key', $event)->exists(), 404);
+
+        $now = now()->utc();
+        DB::table('booking_flow_reads')->upsert([
+            ['event_key' => $event, 'user_id' => $actor->id, 'read_at' => $now, 'dismissed_at' => $now],
+        ], ['event_key', 'user_id'], ['dismissed_at']);
+
+        return $this->json(['event_key' => $event, 'dismissed' => true]);
+    }
     public function ownerRead(Request $r,string $event){return $this->read($r,'owner',$event);}
     public function issuerShow(Request $r) {
         BookingFlow::user($r,'owner');$this->ready();$this->keys($r,[]);

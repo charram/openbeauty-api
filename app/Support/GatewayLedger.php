@@ -33,6 +33,7 @@ final class GatewayLedger {
   $r=self::receipt((int)$s->finance_order_id);if(!$r)return;
   DB::transaction(function()use($s,$reason){
    $o=DB::table('finance_orders')->where('id',$s->finance_order_id)->lockForUpdate()->first();
+   if(!$o || $o->payment_status==='refunded')return;
    DB::table('finance_gateway_receipts')->where('finance_order_id',$o->id)->update(['status'=>'needs_review','updated_at'=>now()->utc()]);
    $b=DB::table('clinic_booking_requests')->find($o->booking_id);
    BookingFlow::event($b,(int)$s->user_id,'gateway_payment_review','gateway_review_'.$s->id,['reason'=>$reason]);

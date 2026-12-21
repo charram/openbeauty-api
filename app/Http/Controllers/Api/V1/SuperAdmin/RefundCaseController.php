@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api\V1\SuperAdmin;
 
 use App\Http\Controllers\Controller;
 use App\Support\BookingFlow;
+use App\Support\ProviderRefundCases;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -76,6 +77,19 @@ final class RefundCaseController extends Controller
     {
         $actor = BookingFlow::user($request, 'owner');
         $this->ready();
+        if (in_array($request->input('status'), ['provider_submit', 'provider_sync'], true)) {
+            abort_unless(Schema::hasColumn('finance_refund_cases', 'provider_operation_id'),
+                503, 'provider_refund_schema_required');
+            $providerInput = $request->validate([
+                'status' => 'required|in:provider_submit,provider_sync',
+                'provider_refund_id' => 'prohibited_unless:status,provider_sync|nullable|string|max:100',
+            ]);
+
+            return $this->result($providerInput['status'] === 'provider_submit'
+                ? ProviderRefundCases::submit($case, (int) $actor->id)
+                : ProviderRefundCases::sync($case, (int) $actor->id, $providerInput['provider_refund_id'] ?? null));
+        }
+
         $input = $request->validate([
             'status' => 'required|in:approved,rejected,recorded',
             'decision_note' => 'required_if:status,rejected|prohibited_unless:status,rejected|nullable|string|min:3|max:500',
@@ -106,6 +120,8 @@ final class RefundCaseController extends Controller
                             ->where('finance_order_id', $order->id)->exists();
                     abort_if($hasPayout, 409, 'recorded_payout_requires_refund_reconciliation');
                 }
+                abort_if($status === 'recorded' && ($row->provider_operation_id ?? null) !== null,
+                    409, 'provider_refund_verification_required');
                 $query->update([
                     'status' => $status, 'decision_note' => $note, 'refund_reference' => $reference,
                     'updated_at' => now()->utc(),

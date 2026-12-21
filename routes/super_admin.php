@@ -67,3 +67,5 @@ Route::prefix('v1/super-admin')
     });
 
 require __DIR__.'/finance_workspace.php';
+
+require __DIR__.'/payment_disputes.php';

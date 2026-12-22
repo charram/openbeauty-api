@@ -65,10 +65,21 @@ final class BookingFlow {
         if(!$fee&&!self::latest((int)$booking->id)&&FinanceRuntimeControl::feeEnabled())
             $fee=FixedBookingFee::quote(self::satang($booking->quoted_price,'quote'))+['estimate'=>true];
         if($fee)$details['clinic_fee']=$fee;
-        DB::table('booking_flow_events')->insertOrIgnore([
+        $inserted = DB::table('booking_flow_events')->insertOrIgnore([
             'booking_id'=>$booking->id,'event_key'=>$key,'kind'=>$kind,'actor_id'=>$actor,
             'details'=>json_encode($details,JSON_THROW_ON_ERROR),'created_at'=>now()->utc(),
         ]);
+        if ($inserted && config('customer_push.enabled') &&
+            in_array($kind, \App\Jobs\SendCustomerBookingPush::KINDS, true)) {
+            $userId = (int) $booking->user_id;
+            DB::afterCommit(static function () use ($userId, $key): void {
+                try {
+                    \App\Jobs\SendCustomerBookingPush::dispatch($userId, $key);
+                } catch (\Throwable) {
+                    logger()->warning('Could not queue customer booking push.');
+                }
+            });
+        }
     }
     public static function requested(object $booking, int $actor, array $offer): void {
         if (!self::enabled()) return;

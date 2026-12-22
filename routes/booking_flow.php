@@ -2,6 +2,8 @@
 use Illuminate\Support\Facades\Route;
 use App\Http\Controllers\Api\V1\BookingFlowController as Flow;
 Route::middleware(['auth:sanctum','throttle:120,1'])->group(function(){
+    Route::post('v1/customer-push/devices', [\App\Http\Controllers\Api\V1\CustomerPushDeviceController::class, 'store'])
+        ->middleware('throttle:10,1');
     Route::get('v1/super-admin/finance/orders/{order}/manual-payout',[\App\Http\Controllers\Api\V1\ManualClinicPayoutController::class,'ownerShow'])->whereNumber('order');
     Route::post('v1/super-admin/finance/orders/{order}/manual-payout',[\App\Http\Controllers\Api\V1\ManualClinicPayoutController::class,'store'])->whereNumber('order')->middleware('throttle:5,1');
     Route::get('v1/super-admin/finance/manual-payouts/{payout}/image',[\App\Http\Controllers\Api\V1\ManualClinicPayoutController::class,'ownerImage'])->whereNumber('payout');

@@ -17,14 +17,19 @@ final class ClinicPresentation
             [ClinicCatalogModeration::class, 'isPublic']));
         $liveServiceIds = array_map('strval', array_column($services, 'id'));
         $content['services'] = array_map([ClinicCatalogModeration::class, 'withoutMetadata'], $services);
-        $today = now('Asia/Bangkok')->format('Y-m-d');
+        $clock = now('Asia/Bangkok');
+        $today = $clock->format('Y-m-d');
+        $minute = $clock->format('H:i');
         foreach (['promotions','packages'] as $kind) {
             $items = ClinicCatalogModeration::items($content, $kind);
-            $visible = array_values(array_filter($items, static function ($item) use ($today, $liveServiceIds) {
+            $visible = array_values(array_filter($items, static function ($item) use ($today, $liveServiceIds, $minute, $kind) {
                 return ClinicCatalogModeration::isPublic($item) && ($item['active'] ?? false)
                     && array_diff(array_map('strval', $item['service_ids'] ?? []), $liveServiceIds) === []
                     && (empty($item['start_date']) || $item['start_date'] <= $today)
-                    && (empty($item['end_date']) || $item['end_date'] >= $today);
+                    && (empty($item['end_date']) || $item['end_date'] >= $today)
+                    && ($kind !== 'promotions' ||
+                        ((($item['start_date'] ?? null) !== $today || empty($item['start_time']) || $minute >= $item['start_time']) &&
+                         (($item['end_date'] ?? null) !== $today || empty($item['end_time']) || $minute < $item['end_time'])));
             }));
             $content['presentation'][$kind] = array_map([ClinicCatalogModeration::class, 'withoutMetadata'], $visible);
         }
@@ -72,6 +77,12 @@ final class ClinicPresentation
                 $prefix.'service_ids' => ['sometimes','array','max:50'],
                 $prefix.'service_ids.*' => ['string',Rule::in($serviceIds)],
             ];
+            if ($kind === 'promotions') {
+                foreach (['start', 'end'] as $edge) {
+                    $rules[$prefix.$edge.'_time'] = ['nullable', 'date_format:H:i'];
+                    $rules[$prefix.$edge.'_date'][] = 'required_with:'.$prefix.$edge.'_time';
+                }
+            }
             if ($kind === 'packages') {
                 $rules[$prefix.'sessions'] = ['required','integer','min:1','max:1000'];
                 $rules[$prefix.'valid_days'] = ['nullable','integer','min:1','max:3650'];
@@ -102,6 +113,16 @@ final class ClinicPresentation
                 }
                 $allowed = ['id','name','name_en','description','price','normal_price','terms','image',
                     'active','start_date','end_date','service_ids','gallery','details'];
+                if ($kind === 'promotions') {
+                    if (isset($item['start_date'], $item['end_date'], $item['end_time']) &&
+                        $item['start_date'] === $item['end_date'] &&
+                        ($item['start_time'] ?? '00:00') >= $item['end_time']) {
+                        throw \Illuminate\Validation\ValidationException::withMessages([
+                            'presentation.promotions.'.$i.'.end_time' => 'End time must be after start time.',
+                        ]);
+                    }
+                    array_push($allowed, 'start_time', 'end_time');
+                }
                 if ($kind === 'packages') array_push($allowed,'sessions','valid_days');
                 if (isset($item['details'])) {
                     $item['details'] = validator($item['details'],[

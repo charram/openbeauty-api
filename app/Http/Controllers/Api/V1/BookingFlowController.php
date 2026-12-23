@@ -90,6 +90,11 @@ final class BookingFlowController extends Controller {
                     ->where('user_id', $actor->id)->lockForUpdate()->first();
                 abort_unless($row, 404);
                 abort_unless($this->completedVisit($booking), 409, 'visit_not_completed');
+                // review-studio-review-complete-v1: the existing transaction also consumes the invitation.
+                // Scope mismatch or upload errors still roll back this read together with the review.
+                DB::table('booking_flow_reads')->insertOrIgnore([
+                    'event_key'=>'visit_completed_'.$booking, 'user_id'=>$actor->id, 'read_at'=>now()->utc(),
+                ]);
                 $existing = DB::table('reviews')->where('booking_id', $booking)->first();
                 if ($existing !== null) {
                     abort_unless(

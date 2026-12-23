@@ -273,3 +273,5 @@ Route::middleware(['auth:sanctum','throttle:20,1'])->group(function () {
     Route::get('v1/admin/clinics/{clinic}/booking-flow/push-settings', [\App\Http\Controllers\Api\V1\ClinicPushController::class, 'settings'])->whereNumber('clinic');
     Route::post('v1/admin/clinics/{clinic}/booking-flow/push-settings', [\App\Http\Controllers\Api\V1\ClinicPushController::class, 'update'])->whereNumber('clinic');
 });
+
+require __DIR__.'/review_studio.php';

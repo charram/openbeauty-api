@@ -58,7 +58,28 @@ class ManualTransferController extends Controller {
     }
     public function instructions(Request $r) {
         $this->customer($r); $this->ready();
-        return $this->json(['recipient' => $this->account(), 'currency' => 'THB', 'automatic_verification' => false, 'max_image_bytes' => 2097152]);
+        return $this->json(['recipient' => $this->account(), 'currency' => 'THB', 'automatic_verification' => false, 'promptpay_available' => \App\Support\PromptPayControl::enabled(), 'max_image_bytes' => 2097152]);
+    }
+    public function promptPay(Request $r, int $order) {
+        $user=$this->customer($r); $this->ready();
+        $data=$r->validate(['version'=>['required','integer','min:0']]);
+        abort_unless(\App\Support\PromptPayControl::enabled(),503,'promptpay_disabled');
+        abort_unless(DB::table('finance_orders')->where('id',$order)->where('user_id',$user)->exists(),404);
+        return DB::transaction(function() use($order,$user,$data) {
+            $o=$this->lockedOrder($order);
+            abort_unless((int)$o->user_id===$user,404);
+            $b=DB::table('clinic_booking_requests')->find($o->booking_id);
+            $snapshot=json_decode($o->pricing_snapshot,true);
+            abort_unless($b && $b->status==='confirmed' && $o->payment_status==='unpaid' && $o->currency==='THB' && (int)$o->version===(int)$data['version'] && is_array($snapshot) && \App\Support\BookingFlow::acceptedForOrder((int)$o->booking_id,(int)$o->id,$snapshot),409,'order_not_payable');
+            $account=$this->account();
+            $issuer=\App\Support\BookingDocuments::issuer();
+            $profile=$issuer?json_decode($issuer->profile,true):[];
+            $tax=(string)($profile['tax_id']??'');
+            abort_unless(preg_match('/^[0-9]{13}$/D',$tax) && hash_equals((string)config('promptpay_qr.verified_tax_id'),$tax) && hash_equals((string)config('promptpay_qr.verified_account'),$account['account_number']),503,'promptpay_recipient_not_verified');
+            $amount=(int)$o->amount_satang;
+            abort_unless($amount>0 && $amount<=99999999999,422,'invalid_amount');
+            return $this->json(['payload'=>\App\Support\PromptPayQr::payload($tax,$amount),'order_id'=>(int)$o->id,'version'=>(int)$o->version,'amount_satang'=>$amount,'recipient'=>$account,'automatic_verification'=>false]);
+        },3);
     }
     public function mine(Request $r) {
         $user = $this->customer($r); $this->ready();

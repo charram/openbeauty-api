@@ -117,7 +117,7 @@ class FinanceController extends Controller
                 ->addSelect('gateway_receipt.provider as gateway_provider');
         }
         if ($bankReady) {
-            $query->leftJoin('finance_bank_receipts as bank_receipt', 'bank_receipt.finance_order_id', '=', 'finance_orders.id')
+            $query->leftJoinSub(DB::table('finance_bank_receipts')->select('finance_order_id')->selectRaw('MAX(id) as receipt_id, SUM(amount_satang) as total_satang')->groupBy('finance_order_id'),'bank_totals','bank_totals.finance_order_id','=','finance_orders.id')->leftJoin('finance_bank_receipts as bank_receipt','bank_receipt.id','=','bank_totals.receipt_id')
                 ->addSelect('bank_receipt.id as bank_receipt_id');
         }
         if ($channel === 'bank') {
@@ -155,7 +155,7 @@ class FinanceController extends Controller
                         $bank->whereNull('gateway_receipt.id')
                             ->whereNotNull('bank_receipt.credited_at')
                             ->whereNotNull('bank_receipt.verified_at')
-                            ->whereColumn('bank_receipt.amount_satang', 'finance_orders.amount_satang')
+                            ->whereColumn('bank_totals.total_satang', 'finance_orders.amount_satang')
                             ->whereExists(function ($proof) {
                                 $proof->selectRaw('1')->from('finance_transfer_evidence as proof')
                                     ->whereColumn('proof.finance_order_id', 'finance_orders.id')

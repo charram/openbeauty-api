@@ -89,7 +89,7 @@ final class ManualClinicPayoutController extends Controller {
                 abort_unless($o->commission_basis_points===null&&(int)$o->commission_satang===$fee['fee_satang']
                     &&(int)$o->clinic_payable_satang===$fee['net_satang'],409,'fixed_fee_order_integrity_error');
             }
-            $gross=$current['company_receipt']['amount_satang'];abort_unless($amount<=$gross,422,'payout_exceeds_verified_receipt');
+            $gross=$current['company_receipt']['amount_satang'];abort_unless($gross===(int)$o->amount_satang,409,'excess_requires_reconciliation');abort_unless($amount<=$gross,422,'payout_exceeds_verified_receipt');
             abort_unless($at->gte(CarbonImmutable::parse($current['company_receipt']['credited_at'])),422,'payout_before_company_credit');
             if($o->clinic_payable_satang!==null)abort_unless($amount===(int)$o->clinic_payable_satang,422,'saved_net_payable_mismatch');
             abort_if(DB::table('finance_transfer_evidence')->where('sha256',hash('sha256',$bytes))->exists(),409,'customer_slip_cannot_be_reused_as_payout');

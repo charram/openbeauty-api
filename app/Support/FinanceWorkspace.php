@@ -31,9 +31,10 @@ class FinanceWorkspace {
             $latest = DB::table('finance_transfer_evidence')->select('finance_order_id')->selectRaw('MAX(id) as latest_id')->groupBy('finance_order_id');
             $query->leftJoinSub($latest,'latest_proof','latest_proof.finance_order_id','=','f.id')
                 ->leftJoin('finance_transfer_evidence as p','p.id','=','latest_proof.latest_id')
-                ->leftJoin('finance_bank_receipts as r','r.finance_order_id','=','f.id')
+                ->leftJoinSub(DB::table('finance_bank_receipts')->select('finance_order_id')->selectRaw('MAX(id) as receipt_id, SUM(amount_satang) as total_satang')->groupBy('finance_order_id'),'receipt_totals','receipt_totals.finance_order_id','=','f.id')
+                ->leftJoin('finance_bank_receipts as r','r.id','=','receipt_totals.receipt_id')
                 ->addSelect('p.id as proof_id','p.status as proof_status','p.recipient_fingerprint','r.id as receipt_id',
-                    'r.evidence_id as receipt_evidence_id','r.amount_satang as receipt_amount_satang','r.account_fingerprint',
+                    'r.evidence_id as receipt_evidence_id','receipt_totals.total_satang as receipt_amount_satang','r.account_fingerprint',
                     'r.credited_at','r.verified_at');
         }
         return $query;
@@ -65,7 +66,7 @@ class FinanceWorkspace {
         $verified = $manual && $hasOrder && $recorded === 'paid' && !$invalidSnapshot
             && $row->receipt_id !== null && $row->proof_id !== null && $row->proof_status === 'approved'
             && (int) $row->receipt_evidence_id === (int) $row->proof_id
-            && (int) $row->receipt_amount_satang === $quote && $quote > 0
+            && (int) $row->receipt_amount_satang >= $quote && $quote > 0
             && $row->credited_at !== null && $row->verified_at !== null
             && is_string($row->recipient_fingerprint) && is_string($row->account_fingerprint)
             && hash_equals($row->recipient_fingerprint,$row->account_fingerprint);
@@ -75,7 +76,7 @@ class FinanceWorkspace {
         if($gatewayVerified)$verified=true;
         $issue = $invalidSnapshot ? 'invalid_order_snapshot' : (($recorded === 'paid' && !$verified) ? 'paid_without_verified_receipt' : ($recorded === 'refunded' ? 'refund_verification_not_connected' : null));
         // A receipt attached to a non-paid order must also be reviewed, never ignored.
-        if ($manual && $hasOrder && $row->receipt_id !== null && !$verified) { $issue ??= 'receipt_order_mismatch'; }
+        if ($manual && $hasOrder && $row->receipt_id !== null && !$verified && !in_array($recorded,['unpaid','pending'],true)) { $issue ??= 'receipt_order_mismatch'; }
         $status = $issue ? 'needs_review' : ($verified ? 'paid_verified' : ($recorded ?? ($quote === 0 ? 'not_required' : 'not_created')));
         $proof = $manual && $hasOrder ? $row->proof_status : null;
         $fixedFee=FixedBookingFee::fromSnapshot(is_array($snapshot)?$snapshot:null);
@@ -97,7 +98,7 @@ class FinanceWorkspace {
                 'amount_satang'=>$invalidSnapshot ? null : $quote,'currency'=>'THB','price_source'=>$hasOrder ? 'saved_order_snapshot' : 'saved_booking_quote',
                 'original_list_price_satang'=>$hasOrder ? ($snapshot['original_list_price_satang']??null) : null,
                 'discount_breakdown'=>$hasOrder ? ($snapshot['discount_breakdown']??null) : null,
-                'integrity_issue'=>$issue],
+                'received_satang'=>$manual&&$hasOrder?(int)($row->receipt_amount_satang??0):0, 'outstanding_satang'=>max(0,(int)$quote-(int)($row->receipt_amount_satang??0)), 'excess_satang'=>max(0,(int)($row->receipt_amount_satang??0)-(int)$quote), 'integrity_issue'=>$issue],
             'company_receipt' => ['status'=>$verified ? ($gatewayVerified?($gateway->settled_at?'gateway_settled':'gateway_captured'):'manually_verified') : 'not_verified',
                 'amount_satang'=>$verified ? ($gatewayVerified?(int)$gateway->amount_satang:(int)$row->receipt_amount_satang) : null,
                 'credited_at'=>$verified ? $this->utc($gatewayVerified?$gateway->captured_at:$row->credited_at) : null],

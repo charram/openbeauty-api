@@ -50,6 +50,7 @@ class ManualTransferController extends Controller {
         DB::table('finance_order_events')->insert(['finance_order_id' => $order, 'actor_id' => $actor,
             'action' => $action, 'before_values' => null, 'after_values' => json_encode($data, JSON_THROW_ON_ERROR), 'created_at' => now()->utc()]);
     }
+    private function received(int $id): int { return (int) DB::table('finance_bank_receipts')->where('finance_order_id',$id)->sum('amount_satang'); }
     private function evidence(object $e): array {
         return ['id' => (int) $e->id, 'order_id' => (int) $e->finance_order_id, 'submitted_by' => (int) $e->submitted_by,
             'status' => $e->status, 'version' => (int) $e->version, 'mime' => $e->mime,
@@ -76,7 +77,7 @@ class ManualTransferController extends Controller {
             $profile=$issuer?json_decode($issuer->profile,true):[];
             $tax=(string)($profile['tax_id']??'');
             abort_unless(preg_match('/^[0-9]{13}$/D',$tax) && hash_equals((string)config('promptpay_qr.verified_tax_id'),$tax) && hash_equals((string)config('promptpay_qr.verified_account'),$account['account_number']),503,'promptpay_recipient_not_verified');
-            $amount=(int)$o->amount_satang;
+            $amount=max(0,(int)$o->amount_satang-$this->received((int)$o->id));
             abort_unless($amount>0 && $amount<=99999999999,422,'invalid_amount');
             return $this->json(['payload'=>\App\Support\PromptPayQr::payload($tax,$amount),'order_id'=>(int)$o->id,'version'=>(int)$o->version,'amount_satang'=>$amount,'recipient'=>$account,'automatic_verification'=>false]);
         },3);
@@ -132,7 +133,7 @@ class ManualTransferController extends Controller {
     }
     public function queue(Request $r) {
         $this->admin($r); $this->ready();
-        $data = $r->validate(['page' => ['nullable','integer','min:1'], 'status' => ['nullable','in:submitted,approved,rejected']]);
+        $data = $r->validate(['page' => ['nullable','integer','min:1','max:99999999999'], 'status' => ['nullable','in:submitted,approved,rejected']]);
         $page = DB::table('finance_transfer_evidence as e')->join('finance_orders as o','o.id','=','e.finance_order_id')
             ->where('e.status', $data['status'] ?? 'submitted')->orderByDesc('e.id')
             ->paginate(10, ['e.id','e.finance_order_id','e.submitted_by','e.mime','e.status','e.version','e.created_at','e.reviewed_by','e.review_note','o.reference','o.amount_satang','o.version as order_version']);
@@ -152,7 +153,7 @@ class ManualTransferController extends Controller {
             'clinic_name'=>DB::table('clinics')->where('id',$o->clinic_id)->value('name'),
             'customer_name'=>DB::table('users')->where('id',$o->user_id)->value('name'),
             'offer_name'=>DB::table('clinic_booking_requests')->where('id',$o->booking_id)->value('offer_name'),
-            'order' => ['id' => (int) $o->id, 'reference' => $o->reference, 'amount_satang' => (int) $o->amount_satang, 'version' => (int) $o->version, 'payment_status' => $o->payment_status],
+            'order' => ['id' => (int) $o->id, 'reference' => $o->reference, 'amount_satang' => (int) $o->amount_satang, 'received_satang'=>$this->received((int)$o->id), 'version' => (int) $o->version, 'payment_status' => $o->payment_status],
             'recipient' => ['bank' => 'KASIKORN', 'account_name' => $e->recipient_name, 'account_last4' => $e->recipient_last4],
             'receipt' => DB::table('finance_bank_receipts')->where('evidence_id', $evidence)->first()]);
     }
@@ -161,7 +162,7 @@ class ManualTransferController extends Controller {
         $this->keys($r, ['decision','version','order_version','note','amount_satang','bank_reference','credited_at','account_last4','bank_credit_checked']);
         $d = $r->validate(['decision' => ['required','in:approve,reject'], 'version' => ['required','integer','min:0'], 'order_version' => ['required','integer','min:0'],
             'note' => ['required','string','min:3','max:500'],
-            'amount_satang' => ['required_if:decision,approve','integer','min:1'],
+            'amount_satang' => ['required_if:decision,approve','integer','min:1','max:99999999999'],
             'bank_reference' => ['required_if:decision,approve','string','regex:/^[A-Za-z0-9-]{6,100}$/D'],
             'credited_at' => ['required_if:decision,approve','date','after:2000-01-01','before_or_equal:now'],
             'account_last4' => ['required_if:decision,approve','string','regex:/^[0-9]{4}$/D'],
@@ -172,7 +173,7 @@ class ManualTransferController extends Controller {
             if (!preg_match('/(Z|[+-][0-9]{2}:[0-9]{2})$/D', $d['credited_at'])) { throw ValidationException::withMessages(['credited_at' => 'explicit_timezone_required']); }
         }
         try {
-            $bookingId=DB::transaction(function () use ($r,$evidence,$d,$account) {
+            [$bookingId,$status,$received]=DB::transaction(function () use ($r,$evidence,$d,$account) {
                 // Match agreement changes: clinic, booking, order, then evidence.
                 $existing = DB::table('finance_transfer_evidence')->find($evidence); abort_unless($existing, 404);
                 $o = $this->lockedOrder((int)$existing->finance_order_id); abort_unless($o, 404);
@@ -184,29 +185,31 @@ class ManualTransferController extends Controller {
                     abort_unless($booking && $booking->status === 'confirmed', 409, 'booking_no_longer_confirmed');
                     $snapshot=json_decode($o->pricing_snapshot,true);abort_unless(is_array($snapshot)&&\App\Support\BookingFlow::acceptedForOrder((int)$o->booking_id,(int)$o->id,$snapshot),409,'customer_agreement_required');
                     abort_unless(hash_equals($e->recipient_fingerprint, hash('sha256', $account['account_number'])), 409, 'receiving_account_changed');
-                    abort_unless((int) $d['amount_satang'] === (int) $o->amount_satang, 422, 'bank_amount_must_match_order');
+                    abort_if(\App\Support\GatewayLedger::receipt((int)$o->id)!==null,409,'gateway_receipt_exists');
                     $ref = strtoupper($d['bank_reference']);
                     abort_if(DB::table('finance_bank_receipts')->where('bank','KASIKORN')->where('bank_reference',$ref)->exists(), 409, 'bank_reference_already_used');
                     DB::table('finance_bank_receipts')->insert(['finance_order_id' => $o->id, 'evidence_id' => $evidence, 'bank' => 'KASIKORN', 'bank_reference' => $ref,
                         'account_fingerprint' => hash('sha256',$account['account_number']), 'account_last4' => substr($account['account_number'],-4),
-                        'amount_satang' => (int) $o->amount_satang, 'credited_at' => CarbonImmutable::parse($d['credited_at'])->utc(), 'verified_by' => $r->user()->id, 'verified_at' => now()->utc()]);
+                        'amount_satang' => (int) $d['amount_satang'], 'credited_at' => CarbonImmutable::parse($d['credited_at'])->utc(), 'verified_by' => $r->user()->id, 'verified_at' => now()->utc()]);
                 }
                 DB::table('finance_transfer_evidence')->where('id',$evidence)->update(['status' => $approved ? 'approved' : 'rejected', 'version' => (int) $e->version + 1,
                     'reviewed_by' => $r->user()->id, 'reviewed_at' => now()->utc(), 'review_note' => $d['note'], 'updated_at' => now()->utc()]);
-                DB::table('finance_orders')->where('id',$o->id)->update(['payment_status' => $approved ? 'paid' : 'unpaid', 'version' => (int) $o->version + 1, 'updated_at' => now()->utc()]);
+                $received=$this->received((int)$o->id);
+                $status=$received >= (int)$o->amount_satang ? 'paid' : 'unpaid';
+                DB::table('finance_orders')->where('id',$o->id)->update(['payment_status' => $status, 'version' => (int) $o->version + 1, 'updated_at' => now()->utc()]);
                 $this->event((int) $o->id,(int) $r->user()->id,$approved ? 'bank_credit_manually_verified' : 'transfer_evidence_rejected',
-                    ['evidence_id' => $evidence, 'payment_status' => $approved ? 'paid' : 'unpaid', 'amount_satang'=>(int)$o->amount_satang,'note' => $d['note'], 'automatic_verification' => false]);
-                return (int)$o->booking_id;
+                    ['evidence_id' => $evidence, 'payment_status' => $status, 'amount_satang'=>(int)$o->amount_satang,'note' => $d['note'], 'automatic_verification' => false]);
+                return [(int)$o->booking_id,$status,$received];
             }, 3);
         } catch (QueryException $e) {
             if (in_array((string) $e->getCode(), ['23000','23505'], true)) { abort(409, 'bank_receipt_already_used'); }
             throw $e;
         }
         $documentReceipt=null;
-        if($d['decision']==='approve'&&\App\Support\BookingFlow::enabled()){
+        if($status==='paid'&&$d['decision']==='approve'&&\App\Support\BookingFlow::enabled()){
             try{$docs=\App\Support\BookingDocuments::prepare(DB::table('clinic_booking_requests')->find($bookingId),'owner');$documentReceipt=$docs['receipt']['number']??null;}
             catch(\Throwable $error){report($error);} // Credit remains verified; document issuance can be retried independently.
         }
-        return $this->json(['evidence' => $this->evidence(DB::table('finance_transfer_evidence')->find($evidence)), 'payment_status' => $d['decision'] === 'approve' ? 'paid' : 'unpaid', 'payout_enabled' => false,'receipt_number'=>$documentReceipt,'receipt_pending'=>$d['decision']==='approve'&&$documentReceipt===null]);
+        return $this->json(['evidence' => $this->evidence(DB::table('finance_transfer_evidence')->find($evidence)), 'payment_status' => $status, 'received_satang'=>$received, 'payout_enabled' => false,'receipt_number'=>$documentReceipt,'receipt_pending'=>$status==='paid'&&$d['decision']==='approve'&&$documentReceipt===null]);
     }
 }

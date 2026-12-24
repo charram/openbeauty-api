@@ -54,12 +54,12 @@ final class RefundCaseController extends Controller
             $gateway = Schema::hasTable('finance_gateway_receipts')
                 ? DB::table('finance_gateway_receipts')->where('finance_order_id', $order->id)->first() : null;
             $bank = Schema::hasTable('finance_bank_receipts')
-                ? DB::table('finance_bank_receipts')->where('finance_order_id', $order->id)->first() : null;
+                ? DB::table('finance_bank_receipts')->where('finance_order_id', $order->id)->selectRaw('SUM(amount_satang) as amount_satang')->havingRaw('COUNT(*) > 0')->first() : null;
             abort_unless(($gateway !== null) !== ($bank !== null), 409, 'verified_receipt_required');
             $channel = $gateway?->provider ?? 'bank';
             $receipt = $gateway ?? $bank;
             abort_unless(in_array($channel, ['omise', 'paypal', 'bank'], true)
-                && (int) $receipt->amount_satang === (int) $order->amount_satang, 409, 'receipt_mismatch');
+                && (int) $receipt->amount_satang >= (int) $order->amount_satang, 409, 'receipt_mismatch');
 
             $id = DB::table('finance_refund_cases')->insertGetId([
                 'finance_order_id' => $order->id, 'amount_satang' => $receipt->amount_satang,

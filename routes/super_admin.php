@@ -8,6 +8,10 @@ use Illuminate\Support\Facades\Route;
 Route::prefix('v1/super-admin')
     ->middleware(['auth:sanctum', RequireSuperAdminOwner::class, 'throttle:120,1'])
     ->group(function () {
+        Route::post('account-erasure/{id}/execute', [\App\Http\Controllers\Api\V1\AccountErasureController::class, 'execute'])->whereNumber('id')->middleware('throttle:5,1');
+        Route::get('account-erasure/{id}/preflight', [\App\Http\Controllers\Api\V1\AccountErasureController::class, 'preflight'])->whereNumber('id')->middleware('throttle:20,1');
+        Route::get('account-erasure', [\App\Http\Controllers\Api\V1\AccountErasureController::class, 'index']);
+        Route::post('account-erasure/{id}', [\App\Http\Controllers\Api\V1\AccountErasureController::class, 'review'])->whereNumber('id')->middleware('throttle:20,1');
         Route::get('platform-owner', [\App\Http\Controllers\Api\V1\SuperAdmin\PlatformOwnerController::class, 'show']);
         Route::post('platform-owner/transfer', [\App\Http\Controllers\Api\V1\SuperAdmin\PlatformOwnerController::class, 'transfer'])
             ->middleware('throttle:3,1');

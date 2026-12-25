@@ -56,7 +56,7 @@ class FirebaseAuthController extends Controller
             Log::info('OTP VERIFY: Verifying Firebase token');
 
             $verifiedToken = $auth->verifyIdToken(
-                $request->input('id_token')
+                $request->input('id_token'), true
             );
 
             Log::info('OTP VERIFY: Firebase token verified', [

@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api\V1\Auth;
 
 use App\Http\Controllers\Controller;
 use App\Models\User;
+use App\Models\SocialAccount;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -96,24 +97,34 @@ class FirebaseAuthController extends Controller
             }
 
             Log::info('OTP VERIFY: Starting database transaction', [
-                'firebase_uid' => $firebaseUid,
                 'elapsed_seconds' => round(microtime(true) - $startedAt, 2),
             ]);
 
-            $user = DB::transaction(function () use ($phone) {
-                $user = User::where('phone', $phone)->first();
+            $user = DB::transaction(function () use ($phone, $firebaseUid) {
+                $user = User::where('phone', $phone)->lockForUpdate()->first();
 
                 if (!$user) {
                     $user = User::create([
                         'name' => 'Open Beauty User',
                         'phone' => $phone,
                         'phone_verified_at' => now(),
-                    ]);
+                    ])->refresh();
                 } elseif (!$user->phone_verified_at) {
                     $user->phone_verified_at = now();
                     $user->save();
                 }
 
+                if ($user->isCustomer()) {
+                    if (SocialAccount::where('firebase_uid',$firebaseUid)->where('user_id','<>',$user->id)->exists()
+                        || SocialAccount::where('user_id',$user->id)->where('provider','phone')->where('firebase_uid','<>',$firebaseUid)->exists()) {
+                        throw new \DomainException('Phone identity requires reconciliation.');
+                    }
+                    $link=SocialAccount::firstOrCreate(
+                        ['provider'=>'phone','firebase_uid'=>$firebaseUid],
+                        ['user_id'=>$user->id,'provider_user_id'=>$firebaseUid]
+                    );
+                    if ((int)$link->user_id !== (int)$user->id) throw new \DomainException('Phone identity requires reconciliation.');
+                }
                 return $user;
             });
 

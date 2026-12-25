@@ -60,7 +60,7 @@ class ProfilePhoneController extends Controller
 
             // Verify Firebase ID Token
             $verifiedToken = $auth->verifyIdToken(
-                $request->input('id_token')
+                $request->input('id_token'), true
             );
 
             $claims = $verifiedToken->claims()->all();

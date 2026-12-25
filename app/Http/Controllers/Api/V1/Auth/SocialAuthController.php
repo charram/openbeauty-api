@@ -39,7 +39,7 @@ class SocialAuthController extends Controller
                 ->createAuth();
 
             $verifiedToken = $auth->verifyIdToken(
-                $validated['id_token']
+                $validated['id_token'], true
             );
 
             $claims = $verifiedToken->claims()->all();

@@ -17,8 +17,8 @@ class ClinicContentController extends Controller
     private function authorizeClinic(Request $request, Clinic $clinic): void
     {
         $user = $request->user();
-        abort_unless($user && ($user->isClinicAdmin() || $user->isSuperAdmin()), 403);
-        if (!$user->isSuperAdmin()) {
+        abort_unless($user && ($user->isClinicAdmin() || \App\Support\SuperAdminAccess::allows($user)), 403);
+        if (!\App\Support\SuperAdminAccess::allows($user)) {
             abort_unless($clinic->users()->where('users.id', $user->id)
                 ->wherePivot('is_active', true)->exists(), 403);
         }
@@ -37,7 +37,7 @@ class ClinicContentController extends Controller
             'close_time','logo','cover_image','is_active','is_verified','content_version']);
         $data['content'] = $this->content($clinic);
         return response()->json(['success'=>true,'data'=>['clinic'=>$data,
-            'can_publish' => (bool) $request->user()->isSuperAdmin()]]);
+            'can_publish' => (bool) \App\Support\SuperAdminAccess::allows($request->user())]]);
     }
 
     public function show(Request $request, Clinic $clinic)
@@ -48,7 +48,7 @@ class ClinicContentController extends Controller
 
     public function publish(Request $request, Clinic $clinic)
     {
-        abort_unless($request->user()?->isSuperAdmin(), 403);
+        abort_unless(\App\Support\SuperAdminAccess::allows($request->user()), 403);
         $data = $request->validate(['is_active'=>['required','boolean'], 'version'=>['required','integer','min:0']]);
         DB::transaction(function () use ($clinic, $data) {
             $row = Clinic::whereKey($clinic->id)->lockForUpdate()->firstOrFail();

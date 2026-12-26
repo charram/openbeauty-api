@@ -206,7 +206,7 @@ try {
     [$status]=$tc('PUT',$base.'/orders/'.$packageId.'/terms',$ownerToken,['version'=>2,'commission_basis_points'=>900,'gateway_fee_payer'=>'clinic']);$check('Terms locked while receipt review is pending',$status===409);
     [$status]=$tc('POST',$upload,$customerToken,['version'=>2,'image_base64'=>base64_encode($png)]);$check('Duplicate submission does not duplicate audit or evidence',$status===409&&DB::table('finance_transfer_evidence')->count()===1);
     $approve=['decision'=>'approve','version'=>0,'order_version'=>2,'note'=>'Bank credit checked by synthetic reviewer','amount_satang'=>250000,'bank_reference'=>'KBANK-TEST-001','credited_at'=>now()->utc()->subMinute()->toIso8601String(),'account_last4'=>'7890','bank_credit_checked'=>'I_VERIFIED_BANK_CREDIT'];
-    foreach([['amount_satang'=>249999],['account_last4'=>'0000'],['bank_credit_checked'=>'no']] as $invalid){[$status]=$tc('POST',$review.'/'.$proofId.'/decision',$ownerToken,array_replace($approve,$invalid));$check('Approval requires exact bank amount, account and explicit attestation',$status===422&&DB::table('finance_bank_receipts')->count()===0);}
+    foreach([['amount_satang'=>0],['account_last4'=>'0000'],['bank_credit_checked'=>'no']] as $invalid){[$status]=$tc('POST',$review.'/'.$proofId.'/decision',$ownerToken,array_replace($approve,$invalid));$check('Approval requires positive bank amount, correct account and explicit attestation',$status===422&&DB::table('finance_bank_receipts')->count()===0);}
     [$status]=$tc('POST',$review.'/'.$proofId.'/decision',$customerToken,$approve);$check('Customer cannot approve own proof',$status===403);
     DB::table('clinic_booking_requests')->where('id',$packageBooking)->update(['status'=>'cancelled']);
     [$status]=$tc('POST',$review.'/'.$proofId.'/decision',$ownerToken,$approve);$check('Cancelled booking cannot be approved',$status===409);
@@ -229,6 +229,49 @@ try {
     $check('Approval does not invent gateway fees or clinic payouts',DB::table('finance_orders')->where('id',$packageId)->value('gateway_fee_satang')===null&&DB::table('finance_orders')->where('id',$packageId)->value('clinic_payable_satang')===null);
     [$status,$own]=$tc('GET','/api/v1/finance/orders',$customerToken);
     $check('Customer order response never exposes commission or reviewer data',$status===200&&!array_key_exists('commission_basis_points',$own['data']['orders'][0])&&!array_key_exists('verified_by',$own['data']['orders'][0]));
+    // Apply the real Fix8 migration to the isolated test database.
+    if (DB::connection()->getDriverName() !== 'sqlite'
+        || DB::connection()->getDatabaseName() !== ':memory:') {
+        throw new RuntimeException('Unsafe test database');
+    }
+
+    $multipleReceiptsMigration = require database_path(
+        'migrations/2026_12_24_140000_allow_multiple_bank_receipts.php'
+    );
+    $multipleReceiptsMigration->up();
+
+    // Fix8: verified partial payment must not mark the order paid.
+    [$status,$partial]=$tc('POST',$review.'/'.$p3id.'/decision',$ownerToken,array_replace($approve,[
+        'order_version'=>$v+3,
+        'amount_satang'=>1,
+        'bank_reference'=>'KBANK-PARTIAL-002'
+    ]));
+    $check('Verified partial credit is recorded without paid status',
+        $status===200
+        && ($partial['data']['payment_status']??null)==='unpaid'
+        && (int)DB::table('finance_bank_receipts')->where('finance_order_id',$id)->sum('amount_satang')===1
+        && DB::table('finance_orders')->where('id',$id)->value('payment_status')==='unpaid');
+
+    $nextVersion=(int)DB::table('finance_orders')->where('id',$id)->value('version');
+    [$status,$nextProof]=$tc('POST','/api/v1/finance/orders/'.$id.'/transfer-evidence',$customerToken,[
+        'version'=>$nextVersion,
+        'image_base64'=>base64_encode($png.'proof4')
+    ]);
+    $nextProofId=$nextProof['data']['evidence']['id']??0;
+    $check('Additional payment evidence is accepted',$status===201&&$nextProofId>0);
+
+    $remaining=(int)DB::table('finance_orders')->where('id',$id)->value('amount_satang')-1;
+    [$status,$settled]=$tc('POST',$review.'/'.$nextProofId.'/decision',$ownerToken,array_replace($approve,[
+        'order_version'=>$nextVersion+1,
+        'amount_satang'=>$remaining,
+        'bank_reference'=>'KBANK-PARTIAL-003'
+    ]));
+    $check('Multiple verified receipts settle order only when cumulative amount is complete',
+        $status===200
+        && ($settled['data']['payment_status']??null)==='paid'
+        && DB::table('finance_bank_receipts')->where('finance_order_id',$id)->count()===2
+        && (int)DB::table('finance_bank_receipts')->where('finance_order_id',$id)->sum('amount_satang')===$remaining+1);
+
     $check('Manual transfer checks remain isolated',DB::connection()->getDatabaseName()===':memory:');
     DB::disconnect('super_test');
     $report['result']=$report['failures']?'FAIL':'PASS';

@@ -78,6 +78,12 @@ try {
     $check('Raw paid flag without verified bank credit cannot issue receipt',$code===200&&$docs['data']['receipt']===null);
     DB::table('finance_orders')->update(['payment_status'=>'unpaid']);
     (require $root.'/database/migrations/2026_12_10_080000_create_finance_transfer_evidence.php')->up();
+    if (DB::connection()->getDriverName() !== 'sqlite'
+        || DB::connection()->getDatabaseName() !== ':memory:'
+        || DB::getDefaultConnection() !== 'flow_test') {
+        throw new RuntimeException('Unsafe test database');
+    }
+    (require $root.'/database/migrations/2026_12_24_140000_allow_multiple_bank_receipts.php')->up();
     config(['app.key'=>'base64:'.base64_encode(random_bytes(32))]);
     $manual=function($actor,$method,$args=[],$body=[]){
         $r=Request::create('/synthetic','POST',$body);$r->setUserResolver(fn()=>User::find($actor));
@@ -101,7 +107,17 @@ try {
     [$code,$pending]=$call(601,'clinicShow',[901,$booking]);$check('Clinic sees pending review before bank verification',$code===200&&$pending['data']['payment']['payment']['status']==='pending');
     $approve=['decision'=>'approve','version'=>0,'order_version'=>DB::table('finance_orders')->value('version'),'note'=>'Synthetic bank statement verification','amount_satang'=>120000,'bank_reference'=>'SYNTHETIC1200','credited_at'=>'2026-12-12T08:30:00+07:00','account_last4'=>'7890','bank_credit_checked'=>'I_VERIFIED_BANK_CREDIT'];
     [$code]=$manual(601,'decide',[$proofId],$approve);$check('Clinic cannot verify company bank credit',$code===403);
-    [$code]=$manual(9,'decide',[$proofId],array_replace($approve,['amount_satang'=>1]));$check('Wrong bank credit amount cannot issue receipt',$code===422&&DB::table('finance_payment_receipts')->count()===0);
+    foreach([
+        ['amount_satang'=>0],
+        ['account_last4'=>'0000'],
+        ['bank_credit_checked'=>'no']
+    ] as $invalid) {
+        [$code]=$manual(9,'decide',[$proofId],array_replace($approve,$invalid));
+        $check('Invalid bank verification cannot issue receipt',
+            $code===422
+            && DB::table('finance_payment_receipts')->count()===0
+            && DB::table('finance_bank_receipts')->count()===0);
+    }
     [$code,$verified]=$manual(9,'decide',[$proofId],$approve);$check('Verified exact bank credit automatically issues one receipt',$code===200&&$verified['data']['receipt_number']!==null&&$verified['data']['receipt_pending']===false&&DB::table('finance_payment_receipts')->count()===1);
     [$code,$paid]=$call(601,'clinicShow',[901,$booking]);$check('Clinic sees verified paid status and matching amount',$code===200&&$paid['data']['payment']['payment']['status']==='paid_verified'&&$paid['data']['payment']['company_receipt']['amount_satang']===120000);
     [$code,$docs]=$call(501,'customerDocuments',[$booking]);$number=$docs['data']['receipt']['number']??null;

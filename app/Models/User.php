@@ -104,7 +104,7 @@ class User extends Authenticatable
         }
 
         if ($this->isSuperAdmin()) {
-            return true;
+            return \App\Support\SuperAdminAccess::allows($this);
         }
 
         if (!$this->isClinicAdmin()) {

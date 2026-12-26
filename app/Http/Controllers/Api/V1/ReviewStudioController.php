@@ -146,7 +146,7 @@ final class ReviewStudioController extends Controller {
                 return DB::table('clinic_showcases')->where('id',$post)->first();
             },1);
         }catch(\Throwable $e){foreach($stored as $path){try{Storage::disk('supabase')->delete($path);}catch(\Throwable $cleanup){report($cleanup);}}throw $e;}
-        foreach($removed as $m){if(isset($m['path']))try{Storage::disk('supabase')->delete($m['path']);}catch(\Throwable $e){report($e);}}
+        foreach($removed as $m){if(\App\Support\OwnedMediaPath::allows($m['path'] ?? null, 'clinic-showcases/'.$clinic))try{Storage::disk('supabase')->delete($m['path']);}catch(\Throwable $e){report($e);}}
         return $this->ok(['post'=>$this->post($result)]);
     }
     public function state(Request $r,int $clinic,int $post) {

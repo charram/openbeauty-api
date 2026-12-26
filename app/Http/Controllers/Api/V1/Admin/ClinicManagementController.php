@@ -22,7 +22,7 @@ class ClinicManagementController extends Controller
             ], 401);
         }
 
-        if (!$user->isSuperAdmin() && !$user->isClinicAdmin()) {
+        if (!\App\Support\SuperAdminAccess::allows($user) && !$user->isClinicAdmin()) {
             return response()->json([
                 'success' => false,
                 'message' => 'You do not have permission to manage clinics.',
@@ -38,7 +38,7 @@ class ClinicManagementController extends Controller
         $query = Clinic::query();
 
         // Clinic admins can only see their active memberships.
-        if (!$user->isSuperAdmin()) {
+        if (!\App\Support\SuperAdminAccess::allows($user)) {
             $query->whereHas('users', function ($members) use ($user) {
                 $members->where('users.id', $user->getKey())
                     ->where('clinic_user.is_active', true);
@@ -100,7 +100,7 @@ class ClinicManagementController extends Controller
             ], 401);
         }
 
-        if (!$user->isClinicAdmin() && !$user->isSuperAdmin()) {
+        if (!$user->isClinicAdmin() && !\App\Support\SuperAdminAccess::allows($user)) {
             return response()->json([
                 'success' => false,
                 'message' => 'You do not have permission to create clinics.',

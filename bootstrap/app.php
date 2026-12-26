@@ -14,6 +14,8 @@ return Application::configure(basePath: dirname(__DIR__))
         health: '/up',
     )
     ->withMiddleware(function (Middleware $middleware): void {
+        $middleware->append(\App\Http\Middleware\ProtectApiResponses::class);
+        $middleware->api(append: [\App\Http\Middleware\EnforceApiBoundary::class]);
 
         // API ไม่ต้อง Redirect ไปหน้า login
         $middleware->redirectGuestsTo(
@@ -24,6 +26,13 @@ return Application::configure(basePath: dirname(__DIR__))
 
     })
     ->withExceptions(function (Exceptions $exceptions): void {
+        $exceptions->respond(function (\Symfony\Component\HttpFoundation\Response $response) {
+            if (request()->is('api', 'api/*')) {
+                $response->headers->set('Cache-Control', 'private, no-store');
+                $response->headers->set('X-Content-Type-Options', 'nosniff');
+            }
+            return $response;
+        });
 
         // API ต้องตอบกลับ JSON เสมอ
         $exceptions->shouldRenderJsonWhen(

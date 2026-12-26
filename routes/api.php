@@ -39,16 +39,16 @@ Route::get('/', function () {
 |--------------------------------------------------------------------------
 */
 
-Route::apiResource('clinics', ClinicController::class);
+Route::apiResource('clinics', ClinicController::class)->only(['index', 'show']);
 
 Route::prefix('v1')->group(function () {
     Route::get('/clinics', [ClinicController::class, 'index']);
 });
 
-Route::apiResource('branches', BranchController::class);
-Route::apiResource('services', ServiceController::class);
-Route::apiResource('promotions', PromotionController::class);
-Route::apiResource('appointments', AppointmentController::class);
+// Legacy unimplemented resource disabled.
+
+
+
 
 /*
 |--------------------------------------------------------------------------

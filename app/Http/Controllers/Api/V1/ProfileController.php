@@ -232,10 +232,7 @@ class ProfileController extends Controller
         if (
             $oldAvatarPath &&
             $oldAvatarPath !== $path &&
-            str_starts_with(
-                $oldAvatarPath,
-                $directory . '/'
-            )
+            \App\Support\OwnedMediaPath::allows($oldAvatarPath, $directory)
         ) {
             try {
                 Storage::disk('supabase')->delete(

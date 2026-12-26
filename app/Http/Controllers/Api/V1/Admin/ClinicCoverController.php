@@ -15,9 +15,9 @@ class ClinicCoverController extends Controller
         $user = $request->user();
 
         abort_unless($user, 401);
-        abort_unless($user->isSuperAdmin() || $user->isClinicAdmin(), 403);
+        abort_unless(\App\Support\SuperAdminAccess::allows($user) || $user->isClinicAdmin(), 403);
 
-        if (!$user->isSuperAdmin()) {
+        if (!\App\Support\SuperAdminAccess::allows($user)) {
             abort_unless(
                 $clinic->users()
                     ->where('users.id', $user->id)

@@ -107,8 +107,7 @@ final class AccountErasure
 
     private function validAvatar(object $user): bool
     {
-        return is_string($user->avatar_path)
-            && preg_match('~^supabase-avatars/'.preg_quote((string)$user->id, '~').'/[A-Za-z0-9_-]+\.[A-Za-z0-9]+$~D', $user->avatar_path) === 1;
+        return OwnedMediaPath::allows($user->avatar_path, 'supabase-avatars/'.$user->id);
     }
 
     public function execute(int $id, bool $maintenance = false): void

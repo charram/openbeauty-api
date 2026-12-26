@@ -25,7 +25,7 @@ class FirebaseAuthController extends Controller
         Log::info('OTP VERIFY: Request received');
 
         $validator = Validator::make($request->all(), [
-            'id_token' => ['required', 'string'],
+            'id_token' => ['required', 'string', 'max:8192'],
         ]);
 
         if ($validator->fails()) {
@@ -84,6 +84,13 @@ class FirebaseAuthController extends Controller
                 ], 403);
             }
 
+            $authTime = $claims['auth_time'] ?? null;
+            if ($authTime instanceof \DateTimeInterface) $authTime = $authTime->getTimestamp();
+            if ((!is_int($authTime) && !(is_string($authTime) && ctype_digit($authTime)))
+                || (int) $authTime < time() - 600 || (int) $authTime > time() + 60) {
+                return response()->json(['success'=>false,'message'=>'Fresh phone verification required.'], 403);
+            }
+
             $phone = $claims['phone_number'] ?? null;
 
             if (
@@ -103,6 +110,9 @@ class FirebaseAuthController extends Controller
             $user = DB::transaction(function () use ($phone, $firebaseUid) {
                 $user = User::where('phone', $phone)->lockForUpdate()->first();
 
+                if ($user && !$user->isCustomer()) {
+                    throw new \DomainException('Customer account required.');
+                }
                 if (!$user) {
                     $user = User::create([
                         'name' => 'Open Beauty User',
@@ -159,9 +169,10 @@ class FirebaseAuthController extends Controller
                 ],
             ]);
 
+        } catch (\DomainException $e) {
+            return response()->json(['success'=>false,'message'=>'Customer identity requires verification.'], 403);
         } catch (FailedToVerifyToken $e) {
             Log::warning('OTP VERIFY: Invalid Firebase token', [
-                'error' => $e->getMessage(),
             ]);
 
             return response()->json([
@@ -172,7 +183,6 @@ class FirebaseAuthController extends Controller
         } catch (\Throwable $e) {
             Log::error('OTP VERIFY: Authentication failed', [
                 'exception' => get_class($e),
-                'error' => $e->getMessage(),
                 'elapsed_seconds' => round(microtime(true) - $startedAt, 2),
             ]);
 

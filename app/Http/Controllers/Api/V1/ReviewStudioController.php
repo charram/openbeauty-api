@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api\V1;
 use App\Http\Controllers\Controller;
 use App\Models\Clinic;
 use App\Support\SuperAdminAccess;
+use App\Support\CommunitySafety;
 use App\Support\ClinicCatalogModeration;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -12,7 +13,7 @@ use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
 
 final class ReviewStudioController extends Controller {
-    private function ok(array $data) { return response()->json(['success'=>true,'data'=>$data]); }
+    private function ok(array $data) { return response()->json(['success'=>true,'data'=>$data])->header('Cache-Control','no-store, private'); }
     private function clinic(Request $r,int $id): Clinic {
         $c=Clinic::findOrFail($id); $u=$r->user();
         abort_unless($u && ($u->isClinicAdmin() || SuperAdminAccess::allows($u)),403);
@@ -45,7 +46,7 @@ final class ReviewStudioController extends Controller {
             'service_id'=>$row->service_id,'service_name'=>$service&&ClinicCatalogModeration::isPublic($service)?$service['name']:null,'service_available'=>$service!==null&&ClinicCatalogModeration::isPublic($service),
             'title'=>$row->title,'description'=>$row->description,'category'=>$row->category,'kind'=>$row->kind,
             'tags'=>json_decode($row->tags,true)?:[],'media'=>$this->safeMedia($row->media),'cover_index'=>(int)$row->cover_index,
-            'consent'=>(bool)$row->consent,'state'=>$row->state,'version'=>(int)$row->version,
+            'consent'=>(bool)$row->consent,'consent_confirmed'=>$row->community_consent_at!==null,'state'=>$row->state,'version'=>(int)$row->version,
             'moderation_reason'=>$row->moderation_reason,'published_at'=>$row->published_at];
     }
     private function listed($q,int $page): array {
@@ -55,14 +56,19 @@ final class ReviewStudioController extends Controller {
     public function publicIndex(Request $r) {
         $d=$r->validate(['kind'=>['nullable',Rule::in(['before_after','influencer','showcase','tips'])],
             'clinic_id'=>['nullable','integer','min:1'],'category'=>['nullable','string','max:100'],'exclude'=>['nullable','integer','min:1']]);
-        $q=DB::table('clinic_showcases')->where('state','published')->whereIn('clinic_id',Clinic::where('is_active',true)->select('id'));
+        CommunitySafety::ready();
+        $q=DB::table('clinic_showcases')->where('state','published')->where('consent',true)
+            ->whereNotNull('community_consent_at')->whereIn('clinic_id',Clinic::where('is_active',true)->select('id'));
+        CommunitySafety::filterClinics($q,$r->user('sanctum'));
         foreach(['kind','clinic_id','category'] as $k) if(isset($d[$k])) $q->where($k,$d[$k]);
         if(isset($d['exclude']))$q->where('id','!=',$d['exclude']);
         return $this->ok($this->listed($q,$this->page($r)));
     }
     public function publicShow(Request $r,int $post) {
-        $row=DB::table('clinic_showcases')->where('id',$post)->where('state','published')
-            ->whereIn('clinic_id',Clinic::where('is_active',true)->select('id'))->first();
+        CommunitySafety::ready();
+        $q=DB::table('clinic_showcases')->where('id',$post)->where('state','published')->where('consent',true)
+            ->whereNotNull('community_consent_at')->whereIn('clinic_id',Clinic::where('is_active',true)->select('id'));
+        $row=CommunitySafety::filterClinics($q,$r->user('sanctum'))->first();
         abort_unless($row,404); return $this->ok(['post'=>$this->post($row)]);
     }
     public function dashboard(Request $r,int $clinic) {
@@ -88,12 +94,13 @@ final class ReviewStudioController extends Controller {
             'service_id'=>['required','string','max:100'],'category'=>['required','string','max:100'],
             'kind'=>['required',Rule::in(['before_after','influencer','showcase','tips'])],
             'tags'=>['present','array','max:8'],'tags.*'=>['string','max:40'],
-            'consent'=>['required','boolean'],'version'=>['required','integer','min:0'],
+            'consent'=>['required','boolean'],'terms_version'=>['nullable','string','max:40'],'version'=>['required','integer','min:0'],
             'retain'=>['present','array','max:7'],'retain.*'=>['string','distinct'],
             'roles'=>['present','array','max:7'],'roles.*'=>[Rule::in(['image','before','after','video'])],
             'cover_index'=>['required','integer','min:0','max:6'],
         ])->validate();
-        $files=$r->file('files',[]); $stored=[]; $removed=[];
+        CommunitySafety::requireTerms((int)$r->user()->id,$d['terms_version']??null);
+        $files=$r->file('files',[]); abort_if($files!==[] && !$d['consent'],422,'media_consent_required'); $stored=[]; $removed=[];
         $hash=hash('sha256',json_encode($d,JSON_THROW_ON_ERROR).implode(';',array_map(fn($f)=>hash_file('sha256',$f->getRealPath()),$files)));
         try {
             $result=DB::transaction(function()use($r,$clinic,$post,$d,$files,$hash,&$stored,&$removed){
@@ -127,12 +134,12 @@ final class ReviewStudioController extends Controller {
                     abort_unless($video?($role==='video'):($role!=='video'&&$file->getSize()<=5*1024*1024),422,'invalid_media_role_or_size');
                     $path=$file->store('clinic-showcases/'.$clinic,'supabase');abort_unless(is_string($path)&&$path!=='',503,'upload_failed');$stored[]=$path;
                     $url=Storage::disk('supabase')->url($path);abort_unless(parse_url($url,PHP_URL_SCHEME)==='https',503,'https_storage_required');
-                    $media[]=['id'=>(string)Str::uuid(),'type'=>$video?'video':'image','role'=>$role,'url'=>$url,'path'=>$path];
+                    $media[]=['id'=>(string)Str::uuid(),'type'=>$video?'video':'image','role'=>$role,'url'=>$url,'path'=>$path,'sha256'=>hash_file('sha256',$file->getRealPath())];
                 }
                 abort_unless(count($media)<=7&&count(array_filter($media,fn($m)=>$m['type']==='video'))<=1,422,'too_many_media');
                 abort_unless($media===[]?$d['cover_index']===0:isset($media[$d['cover_index']]),422,'invalid_cover');
                 $values=array_intersect_key($d,array_flip(['title','description','service_id','category','kind','consent','cover_index']));
-                $values+=['tags'=>json_encode($d['tags'],JSON_THROW_ON_ERROR),'media'=>json_encode($media,JSON_THROW_ON_ERROR),
+                $values+=['community_consent_at'=>$d['consent']?now()->utc():null,'community_consent_by'=>$d['consent']?$r->user()->id:null,'tags'=>json_encode($d['tags'],JSON_THROW_ON_ERROR),'media'=>json_encode($media,JSON_THROW_ON_ERROR),
                     'state'=>'draft','moderation_reason'=>null,'moderated_by'=>null,'published_at'=>null,'version'=>$d['version']+1,'updated_at'=>now()];
                 if($row) DB::table('clinic_showcases')->where('id',$post)->update($values);
                 else $post=DB::table('clinic_showcases')->insertGetId($values+['clinic_id'=>$clinic,'request_key'=>$d['request_key'],'request_hash'=>$hash,'created_at'=>now()]);
@@ -150,9 +157,10 @@ final class ReviewStudioController extends Controller {
             $row=DB::table('clinic_showcases')->where('clinic_id',$clinic)->where('id',$post)->lockForUpdate()->first();abort_unless($row,404);
             abort_unless((int)$row->version===(int)$d['version'],409,'content_changed_reload');
             if($d['action']==='submit'){
+                CommunitySafety::requireTerms((int)$r->user()->id,$r->input('terms_version'));
                 abort_unless(in_array($row->state,['draft','rejected'],true),409,'invalid_state');
-                abort_unless($row->consent,422,'consent_required');$media=json_decode($row->media,true);
-                abort_unless(count($media)>0,422,'media_required');
+                abort_unless($row->consent && $row->community_consent_at!==null,422,'consent_required');$media=json_decode($row->media,true);
+                abort_unless(CommunitySafety::validShowcaseMedia($media,$row->kind),422,'invalid_before_after_media');
                 abort_unless(collect($this->services($c))->contains(fn($s)=>(string)$s['id']===$row->service_id&&ClinicCatalogModeration::isPublic($s)),422,'service_unavailable');
                 if($row->kind==='before_after')abort_unless(collect($media)->contains('role','before')&&collect($media)->contains('role','after'),422,'before_after_pair_required');
             }
@@ -177,7 +185,8 @@ final class ReviewStudioController extends Controller {
             abort_unless((int)$row->version===(int)$d['version'],409,'content_changed_reload');
             abort_unless(in_array($row->state,['pending','published'],true),409,'invalid_state');
             if($d['decision']==='published'){
-                abort_unless($row->consent&&count(json_decode($row->media,true))>0,422,'invalid_publication');
+                abort_unless($row->consent && $row->community_consent_at!==null &&
+                    CommunitySafety::validShowcaseMedia(json_decode($row->media,true)?:[],$row->kind),422,'invalid_publication');
                 abort_unless(collect($this->services($c))->contains(fn($s)=>(string)$s['id']===$row->service_id&&ClinicCatalogModeration::isPublic($s)),422,'service_unavailable');
             }
             DB::table('clinic_showcases')->where('id',$post)->update(['state'=>$d['decision'],'moderation_reason'=>$d['reason']??null,
@@ -197,11 +206,13 @@ final class ReviewStudioController extends Controller {
     public function reply(Request $r,int $clinic,int $review) {
         $this->clinic($r,$clinic);$d=$r->validate(['body'=>['required','string','max:2000'],'version'=>['required','integer','min:0']]);
         abort_unless(trim($d['body'])!=='',422,'empty_reply');
+        CommunitySafety::requireTerms((int)$r->user()->id,$r->input('terms_version'));
         DB::transaction(function()use($r,$clinic,$review,$d){
             Clinic::whereKey($clinic)->lockForUpdate()->firstOrFail();$this->clinic($r,$clinic);
             abort_unless($this->visibleReviews($clinic)->where('r.id',$review)->lockForUpdate()->first(),404);
             $old=DB::table('clinic_review_replies')->where('review_id',$review)->first();
             abort_unless(($old?(int)$old->version:0)===(int)$d['version'],409,'reply_changed_reload');
+            abort_if($old && $old->moderation_hidden_at!==null,409,'reply_hidden_by_moderator');
             $values=['clinic_id'=>$clinic,'actor_id'=>$r->user()->id,'body'=>$d['body'],'version'=>$d['version']+1,'updated_at'=>now()];
             if($old)DB::table('clinic_review_replies')->where('review_id',$review)->update($values);
             else DB::table('clinic_review_replies')->insert($values+['review_id'=>$review,'created_at'=>now()]);
@@ -209,18 +220,24 @@ final class ReviewStudioController extends Controller {
     }
     public function publicReviews(Request $r,int $clinic) {
         Clinic::whereKey($clinic)->where('is_active',true)->firstOrFail();
-        $p=$this->visibleReviews($clinic)->leftJoin('clinic_review_replies as reply','reply.review_id','=','r.id')
+        CommunitySafety::ready();
+        $base=CommunitySafety::filterReviewAuthors($this->visibleReviews($clinic),$r->user('sanctum'));
+        CommunitySafety::filterClinics($base,$r->user('sanctum'),'r.clinic_id');
+        $p=$base->leftJoin('clinic_review_replies as reply',function($j){$j->on('reply.review_id','=','r.id')->whereNull('reply.moderation_hidden_at');})
             ->leftJoin('clinic_booking_requests as b','b.id','=','r.booking_id')->orderByDesc('r.id')
-            ->paginate(8,['r.id','r.rating','r.comment','r.media','r.created_at','b.offer_name','reply.body as reply'],'page',$this->page($r));
-        return $this->ok(['clinic_id'=>$clinic,'reviews'=>$p->getCollection()->map(function($r){$r->media=$this->safeMedia($r->media);$r->verified=true;return $r;})->values(),
+            ->paginate(8,['r.id','r.rating','r.comment','r.media','r.community_media_consent_at','r.created_at','b.offer_name','reply.body as reply'],'page',$this->page($r));
+        return $this->ok(['clinic_id'=>$clinic,'reviews'=>$p->getCollection()->map(function($r){$r->media=$r->community_media_consent_at!==null?$this->safeMedia($r->media):[];unset($r->community_media_consent_at);$r->verified=true;return $r;})->values(),
             'page'=>$p->currentPage(),'has_more'=>$p->hasMorePages()]);
     }
     public function publicFeedback(Request $r) {
-        $p=$this->visibleReviews()->join('clinics as c','c.id','=','r.clinic_id')->where('c.is_active',true)
-            ->leftJoin('clinic_review_replies as reply','reply.review_id','=','r.id')
+        CommunitySafety::ready();
+        $base=CommunitySafety::filterReviewAuthors($this->visibleReviews(),$r->user('sanctum'));
+        CommunitySafety::filterClinics($base,$r->user('sanctum'),'r.clinic_id');
+        $p=$base->join('clinics as c','c.id','=','r.clinic_id')->where('c.is_active',true)
+            ->leftJoin('clinic_review_replies as reply',function($j){$j->on('reply.review_id','=','r.id')->whereNull('reply.moderation_hidden_at');})
             ->leftJoin('clinic_booking_requests as b','b.id','=','r.booking_id')->orderByDesc('r.id')
-            ->paginate(8,['r.id','r.clinic_id','c.name as clinic_name','r.rating','r.comment','r.media','r.created_at','b.offer_name','reply.body as reply'],'page',$this->page($r));
-        return $this->ok(['reviews'=>$p->getCollection()->map(function($r){$r->media=$this->safeMedia($r->media);$r->verified=true;return $r;})->values(),
+            ->paginate(8,['r.id','r.clinic_id','c.name as clinic_name','r.rating','r.comment','r.media','r.community_media_consent_at','r.created_at','b.offer_name','reply.body as reply'],'page',$this->page($r));
+        return $this->ok(['reviews'=>$p->getCollection()->map(function($r){$r->media=$r->community_media_consent_at!==null?$this->safeMedia($r->media):[];unset($r->community_media_consent_at);$r->verified=true;return $r;})->values(),
             'page'=>$p->currentPage(),'has_more'=>$p->hasMorePages()]);
     }
     private function invitations(int $clinic) {

@@ -277,3 +277,5 @@ Route::middleware(['auth:sanctum','throttle:20,1'])->group(function () {
 });
 
 require __DIR__.'/review_studio.php';
+
+require __DIR__.'/community_safety.php';

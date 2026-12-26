@@ -70,9 +70,11 @@ final class BookingFlowController extends Controller {
         $actor = BookingFlow::user($request, 'customer');
         $this->ready();
         abort_unless(Schema::hasColumn('reviews', 'booking_id'), 503, 'visit_reviews_migration_required');
-        $this->keys($request, ['rating', 'comment', 'photos', 'video']);
+        $this->keys($request, ['rating', 'comment', 'photos', 'video', 'terms_version', 'media_consent']);
         $data = $request->validate([
             'rating' => ['required', 'integer', 'between:1,5'],
+            'terms_version' => ['nullable','string','max:40'],
+            'media_consent' => ['sometimes','accepted'],
             'comment' => ['nullable', 'string', 'max:2000'],
             'photos' => ['sometimes', 'array', 'max:2'],
             'photos.*' => ['required', 'file', 'mimetypes:image/jpeg,image/png,image/webp', 'max:2048'],
@@ -83,6 +85,8 @@ final class BookingFlowController extends Controller {
         if ($request->hasFile('video')) {
             $files[] = ['video', $request->file('video')];
         }
+        \App\Support\CommunitySafety::requireTerms((int)$actor->id,$data['terms_version']??null);
+        abort_if($files !== [] && !$request->boolean('media_consent'),422,'media_consent_required');
         $stored = [];
         try {
             $row = DB::transaction(function () use ($actor, $booking, $data, $files, &$stored) {
@@ -126,7 +130,7 @@ final class BookingFlowController extends Controller {
                     'rating' => (int) $data['rating'],
                     'comment' => $data['comment'] ?? null,
                     'is_verified' => true,
-                    ...($media === [] ? [] : ['media' => json_encode($media, JSON_THROW_ON_ERROR)]),
+                    ...($media === [] ? [] : ['media' => json_encode($media, JSON_THROW_ON_ERROR), 'community_media_consent_at'=>now()->utc()]),
                     'created_at' => now(),
                     'updated_at' => now(),
                 ]);

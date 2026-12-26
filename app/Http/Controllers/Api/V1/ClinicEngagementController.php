@@ -144,6 +144,10 @@ final class ClinicEngagementController extends Controller
         if (Schema::hasColumn('reviews', 'media')) {
             $columns[] = 'media';
         }
+        if ($verifiedOnly) {
+            \App\Support\CommunitySafety::ready();
+            $columns[]='community_media_consent_at';
+        }
         $canModerate = Schema::hasColumn('reviews', 'moderation_hidden_at');
         if ($canModerate) $columns[] = 'moderation_hidden_at';
         $rows = DB::table('reviews')
@@ -160,7 +164,11 @@ final class ClinicEngagementController extends Controller
             ->when($verifiedOnly && $canModerate, fn ($query) => $query->whereNull('moderation_hidden_at'))
             ->when($clinic !== null, fn ($query) => $query->where('clinic_id', $clinic))
             ->whereBetween('rating', [1, 5])
-            ->when($verifiedOnly, fn ($query) => $query->where('is_verified', true))
+            ->when($verifiedOnly, function ($query) use ($request) {
+                $query->where('is_verified',true);
+                \App\Support\CommunitySafety::filterReviewAuthors($query,$request->user('sanctum'),'reviews.user_id');
+                \App\Support\CommunitySafety::filterClinics($query,$request->user('sanctum'),'reviews.clinic_id');
+            })
             ->orderByDesc('id')
             ->paginate(20, $columns, 'page', $input['page'] ?? 1);
 
@@ -178,7 +186,7 @@ final class ClinicEngagementController extends Controller
                 'rating' => (int) $row->rating,
                 'hidden' => ($row->moderation_hidden_at ?? null) !== null,
                 'comment' => $row->comment,
-                'media' => json_decode($row->media ?? '[]', true) ?? [],
+                'media' => (!$verifiedOnly || ($row->community_media_consent_at??null)!==null) ? (json_decode($row->media ?? '[]', true) ?? []) : [],
                 'verified' => (bool) $row->is_verified,
                 'created_at' => $row->created_at,
             ])->values()->all(),

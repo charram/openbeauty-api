@@ -29,6 +29,9 @@ try {
     Schema::create('booking_flow_events',function(Blueprint $t){$t->id();$t->integer('booking_id');$t->string('kind');$t->string('event_key')->unique();$t->timestamps();});
     Schema::create('booking_flow_reads',function(Blueprint $t){$t->id();$t->string('event_key');$t->integer('user_id');$t->timestamp('read_at');});
     $migration=require $root.'/database/migrations/2026_12_23_120000_create_review_studio.php';$migration->up();
+    (require $root.'/database/migrations/2026_12_18_010000_create_clinic_chat_messages.php')->up();
+    (require $root.'/database/migrations/2026_12_26_080000_create_community_safety.php')->up();
+    Schema::table('reviews',fn(Blueprint $t)=>$t->unsignedBigInteger('moderated_by')->nullable());
     foreach([[9,'super_admin',\App\Support\SuperAdminAccess::EMAIL],[10,'super_admin','other@example.test'],[501,'customer','a@example.test'],[502,'customer','b@example.test'],[601,'clinic_admin','c@example.test'],[602,'clinic_admin','d@example.test']] as [$id,$role,$email])DB::table('users')->insert(['id'=>$id,'name'=>'Synthetic '.$id,'role'=>$role,'email'=>$email]);
     foreach([901,902] as $id)DB::table('clinics')->insert(['id'=>$id,'name'=>'Clinic '.$id,'is_active'=>true,'upload_content'=>json_encode(['services'=>[['id'=>'s'.$id,'name'=>'Service '.$id,'category'=>'Skin']]])]);
     DB::table('clinic_user')->insert([['user_id'=>601,'clinic_id'=>901,'is_active'=>true],['user_id'=>602,'clinic_id'=>902,'is_active'=>true]]);
@@ -40,7 +43,7 @@ try {
         catch(\Symfony\Component\HttpKernel\Exception\HttpExceptionInterface $e){return [$e->getStatusCode(),['message'=>$e->getMessage()]];}
     };
     $payload=['request_key'=>(string)\Illuminate\Support\Str::uuid(),'title'=>'Clinic case','description'=>'Actual case description','service_id'=>'s901','category'=>'Skin','kind'=>'before_after','tags'=>['Skin'],
-        'consent'=>false,'version'=>0,'retain'=>[],'roles'=>[],'cover_index'=>0];
+        'consent'=>false,'terms_version'=>\App\Support\CommunitySafety::TERMS_VERSION,'version'=>0,'retain'=>[],'roles'=>[],'cover_index'=>0];
     [$code,$result]=$call(601,'save',[901],['payload'=>json_encode($payload)]);$id=$result['data']['post']['id']??0;
     $check('Clinic creates own draft',$code===200&&$id>0&&$result['data']['post']['state']==='draft');
     [$retryCode,$retry]=$call(601,'save',[901],['payload'=>json_encode($payload)]);
@@ -86,6 +89,66 @@ try {
     [$code,$invites]=$call(601,'invites',[901]);$check('Invitation status comes from submitted review',$code===200&&$invites['data']['invitations'][1]['status']==='reviewed'&&$invites['data']['invitations'][0]['status']==='awaiting_review');
     $call(601,'invite',[901,702]);$call(601,'invite',[901,702]);$check('Repeated invitation checks do not spam events',DB::table('booking_flow_events')->count()===2);
     [$code]=$call(601,'invite',[901,701]);$check('Already reviewed visit not invited again',$code===409);
+    $safety=function(?int $user,string $method,array $data=[],array $args=[],bool $chat=false) {
+        $r=Request::create('/api/v1/check','POST',$data);
+        $r->setUserResolver(fn()=>$user?User::find($user):null);
+        try {
+            $controller=$chat?new \App\Http\Controllers\Api\V1\ClinicChatController():new \App\Http\Controllers\Api\V1\CommunitySafetyController();
+            $v=$controller->$method($r,...$args);
+            return [$v->getStatusCode(),$v->getData(true)['data']];
+        } catch(\Illuminate\Validation\ValidationException $e) { return [422,[]]; }
+        catch(\Symfony\Component\HttpKernel\Exception\HttpExceptionInterface $e){return [$e->getStatusCode(),[]];}
+    };
+    $version=\App\Support\CommunitySafety::TERMS_VERSION;
+    $clinic=\App\Models\Clinic::findOrFail(901);
+    [$status]=$safety(501,'customer',['message'=>'No accepted terms','request_key'=>'missing_terms'],[$clinic],true);
+    $check('Chat refuses posting before terms acceptance',$status===422);
+    [$status,$thread]=$safety(501,'customer',['message'=>'Synthetic customer message','request_key'=>'chat_1','terms_version'=>$version],[$clinic],true);
+    $check('Terms acceptance stored and real chat sent',$status===200&&$thread['terms_accepted']&&DB::table('community_terms_acceptances')->where('user_id',501)->count()===1);
+    $message=$thread['messages'][0]['id'];
+    [$foreign]=$safety(502,'report',['type'=>'chat','id'=>$message,'reason'=>'abuse']);
+    [$wrongClinic]=$safety(602,'report',['type'=>'chat','id'=>$message,'reason'=>'abuse']);
+    $check('Unrelated customer and clinic cannot report private chat',$foreign===404&&$wrongClinic===403);
+    [$status,$report]=$safety(601,'report',['type'=>'chat','id'=>$message,'reason'=>'abuse']);
+    [$again,$same]=$safety(601,'report',['type'=>'chat','id'=>$message,'reason'=>'spam']);
+    $check('Authorized clinic report idempotent',$status===200&&$again===200&&$report['report_id']===$same['report_id']&&DB::table('community_reports')->count()===1);
+    [$status]=$safety(501,'report',['type'=>'chat','id'=>$message,'reason'=>'abuse']);
+    $check('Cannot report own chat message',$status===404);
+    [$status]=$safety(601,'chatBlock',['clinic_id'=>901,'customer_id'=>501,'blocked'=>true]);
+    [$sendBlocked]=$safety(501,'customer',['message'=>'Cannot send','request_key'=>'blocked','terms_version'=>$version],[$clinic],true);
+    [$sendBlockedClinic]=$safety(601,'clinic',['message'=>'Cannot send','request_key'=>'blocked_admin','terms_version'=>$version],[$clinic,501],true);
+    $check('Block stops messages in both directions',$status===200&&$sendBlocked===409&&$sendBlockedClinic===409);
+    [$status]=$safety(501,'chatBlock',['clinic_id'=>901,'blocked'=>true]);
+    [$status,$block]=$safety(601,'chatBlock',['clinic_id'=>901,'customer_id'=>501,'blocked'=>false]);
+    $check('One side cannot remove the other side block',$status===200&&$block['chat_blocked']&&!$block['blocked_by_me']);
+    [$status,$unblock]=$safety(501,'chatBlock',['clinic_id'=>901,'blocked'=>false]);
+    $check('Both sides unblock then allow chat',$status===200&&!$unblock['chat_blocked']);
+    [$notOwner]=$safety(10,'index');
+    [$owner,$queue]=$safety(9,'index');
+    $check('Only designated owner reads report queue',$notOwner===403&&$owner===200&&count($queue['reports'])===1);
+    [$status]=$safety(9,'resolve',['decision'=>'hide','reason'=>'Synthetic moderation'],[$report['report_id']]);
+    [$status2,$thread2]=$safety(501,'customer',['message'=>'Next message','request_key'=>'chat_2'],[$clinic],true);
+    $check('Moderator hides reported chat without deleting history',$status===200&&$status2===200&&$thread2['messages'][0]['hidden']&&$thread2['messages'][0]['message']==='[removed]'&&DB::table('clinic_chat_messages')->count()===2);
+    [$status]=$safety(9,'resolve',['decision'=>'dismiss','reason'=>'Already done'],[$report['report_id']]);
+    $check('Resolved reports cannot be overwritten',$status===409);
+    [$status]=$safety(502,'reviewBlock',['review_id'=>1]);
+    [$status,$blockedFeed]=$call(502,'publicFeedback');
+    [$status,$guestFeed]=$call(0,'publicFeedback');
+    $check('Author block is private and filters only the blocking customer',count($blockedFeed['data']['reviews'])===0&&count($guestFeed['data']['reviews'])===1);
+    [$status,$blocks]=$safety(502,'blocks');
+    $blockId=$blocks['reviews'][0]['id'];
+    $safety(501,'unblock',['type'=>'review','id'=>$blockId]);
+    $check('Other users cannot unblock private block',DB::table('community_review_blocks')->where('id',$blockId)->exists());
+    $safety(502,'unblock',['type'=>'review','id'=>$blockId]);
+    [$status,$unblockedFeed]=$call(502,'publicFeedback');
+    $check('Unblocking restores author in feed',count($unblockedFeed['data']['reviews'])===1);
+    $check('Before-after same media is rejected',!\App\Support\CommunitySafety::validShowcaseMedia([
+        ['id'=>'a','role'=>'before','type'=>'image','url'=>'https://example.test/same.jpg'],
+        ['id'=>'b','role'=>'after','type'=>'image','url'=>'https://example.test/same.jpg'],
+    ],'before_after'));
+    DB::table('reviews')->where('id',1)->update(['media'=>json_encode([['type'=>'image','url'=>'https://example.test/unconfirmed.jpg']])]);
+    [$status,$noConsent]=$call(0,'publicFeedback');
+    $check('Unconfirmed legacy review media is not publicly returned',$status===200&&$noConsent['data']['reviews'][0]['media']===[]);
     $check('Isolated connection retained',DB::getDefaultConnection()==='studio_test');
 } catch(\Throwable $e) { $fail++; $report['error']=get_class($e).': '.$e->getMessage(); }
 $report['passed']=$fail===0; echo json_encode($report,JSON_PRETTY_PRINT|JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES).PHP_EOL;exit($fail===0?0:1);

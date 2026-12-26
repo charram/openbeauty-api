@@ -27,6 +27,9 @@ final class AccountErasure
         'social_accounts' => 'user_id',
         'reviews' => 'user_id',
         'customer_saved_cards' => 'user_id',
+        'community_terms_acceptances' => 'user_id',
+        'community_review_blocks' => 'user_id',
+        'community_chat_blocks' => 'customer_id',
     ];
 
     public function inspect(object $row, ?object $user): array
@@ -52,7 +55,8 @@ final class AccountErasure
             $n = DB::table($ref->schema_name.'.'.$ref->table_name)->where($ref->column_name, $user->id)->count();
             $counts[$key] = $n;
             if ($n && (self::CLEAN[$ref->table_name] ?? null) !== $ref->column_name
-                && !($ref->table_name === 'account_erasure_requests' && $ref->column_name === 'user_id')) {
+                && !($ref->table_name === 'account_erasure_requests' && $ref->column_name === 'user_id')
+                && !($ref->table_name === 'community_review_blocks' && $ref->column_name === 'blocked_user_id')) {
                 $blocks[] = 'retention_review:'.$key;
             }
         }
@@ -141,6 +145,7 @@ final class AccountErasure
             foreach (self::CLEAN as $table => $column) {
                 DB::table($table)->where($column, $user->id)->delete();
             }
+            DB::table('community_review_blocks')->where('blocked_user_id',$user->id)->delete();
             DB::table('personal_access_tokens')->where('tokenable_type', User::class)->where('tokenable_id', $user->id)->delete();
             DB::table('sessions')->where('user_id', $user->id)->delete();
             if ($user->email) DB::table('password_reset_tokens')->where('email', $user->email)->delete();

@@ -556,6 +556,12 @@ try {
       '2026_07_22_105342_create_reviews_table.php',
       '2026_07_22_105348_create_favorites_table.php',
       '2026_12_17_100000_create_booking_owner_notes.php',
+      '2026_12_17_110000_link_reviews_to_booking_visits.php',
+      '2026_12_17_130000_add_media_to_reviews.php',
+      '2026_12_18_010000_create_clinic_chat_messages.php',
+      '2026_12_18_050000_add_clinic_invitations_and_review_moderation.php',
+      '2026_12_23_120000_create_review_studio.php',
+      '2026_12_26_080000_create_community_safety.php',
     ] as $migration)(require $root.'/database/migrations/'.$migration)->up();
     $engagement=function(?int $id,string $method,int $key,array $body=[],bool $notes=false){
       $request=Request::create('/synthetic-engagement', $body===[]?'GET':'POST',$body);
@@ -599,10 +605,9 @@ try {
       &&$readStatus===200&&$readNote['note']==='Synthetic private note'
       &&$bookingStatus===200&&!str_contains(json_encode($visibleBooking),'Synthetic private note'));
 
-    (require $root.'/database/migrations/2026_12_17_110000_link_reviews_to_booking_visits.php')->up();
     $visitBooking=DB::table('clinic_booking_requests')->find($lb);
     $version=(int)$visitBooking->version;
-    [$status]=$call(501,'submitVisitReview',[$lb],['rating'=>5]);
+    [$status]=$call(501,'submitVisitReview',[$lb],['terms_version'=>\App\Support\CommunitySafety::TERMS_VERSION,'rating'=>5]);
     [$futureStatus]=$call(601,'completeVisit',[901,$lb],['booking_version'=>$version]);
     $check('Reviews require a recorded visit and clinic cannot close a future appointment',
       $status===409&&$futureStatus===409);
@@ -615,9 +620,9 @@ try {
     [$foreign]=$call(602,'completeVisit',[901,$lb],['booking_version'=>$version]);
     [$clinicStatus,$clinicVisit]=$call(601,'completeVisit',[901,$lb],['booking_version'=>$version]);
     [$repeat]=$call(601,'completeVisit',[901,$lb],['booking_version'=>$version]);
-    [$otherReview]=$call(502,'submitVisitReview',[$lb],['rating'=>5]);
-    [$reviewStatus,$customerVisit]=$call(501,'submitVisitReview',[$lb],['rating'=>5,'comment'=>'Synthetic completed visit']);
-    [$repeatReview]=$call(501,'submitVisitReview',[$lb],['rating'=>1]);
+    [$otherReview]=$call(502,'submitVisitReview',[$lb],['terms_version'=>\App\Support\CommunitySafety::TERMS_VERSION,'rating'=>5]);
+    [$reviewStatus,$customerVisit]=$call(501,'submitVisitReview',[$lb],['terms_version'=>\App\Support\CommunitySafety::TERMS_VERSION,'rating'=>5,'comment'=>'Synthetic completed visit']);
+    [$repeatReview]=$call(501,'submitVisitReview',[$lb],['terms_version'=>\App\Support\CommunitySafety::TERMS_VERSION,'rating'=>1]);
     [$ownerStatus,$ownerVisit]=$call(9,'ownerShow',[$lb]);
     foreach (['publicReviews'=>null,'clinicReviews'=>601,'ownerReviews'=>9] as $method=>$viewer) {
       [$reviewListStatus,$reviewList]=$engagement($viewer,$method,901);

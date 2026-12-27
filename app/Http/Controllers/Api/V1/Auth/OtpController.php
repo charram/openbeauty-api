@@ -98,6 +98,10 @@ class OtpController extends Controller
                     'text' => "Your Open Beauty verification code is {$code}. It expires in 5 minutes. Do not share this code.",
                 ]);
             if (!$response->successful() || !$response->json('id')) {
+                \Illuminate\Support\Facades\Log::warning('OTP_RESEND_REJECTED', [
+                    'http_status' => $response->status(),
+                    'error_type' => $response->json('name'),
+                ]);
                 throw new \RuntimeException('Email delivery rejected');
             }
         } catch (\Throwable $e) {

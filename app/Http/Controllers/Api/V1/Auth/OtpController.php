@@ -8,7 +8,7 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
-use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\RateLimiter;
 
 class OtpController extends Controller
@@ -24,9 +24,15 @@ class OtpController extends Controller
     {
         $validated = $request->validate([
             'email' => ['required', 'email', 'max:255'],
+            'password' => ['nullable', 'string', 'max:255'],
         ]);
 
         $email = $validated['email'];
+        $apiKey = config('services.resend.key');
+        $sender = config('mail.from.address');
+        if (!$apiKey || !$sender || $sender === 'hello@example.com') {
+            return response()->json(['success' => false, 'message' => 'Email delivery unavailable.'], 503);
+        }
 
         $key = 'otp-request:' . hash(
             'sha256',
@@ -45,16 +51,22 @@ class OtpController extends Controller
         $user = User::where('email', $email)->first();
 
         // ไม่เปิดเผยว่ามีอีเมลนี้ในระบบหรือไม่
-        if (!$user || $user->email_verified_at !== null) {
+        if (!$user || $user->email_verified_at !== null || ($user->isCustomer() && (!$user->password || !Hash::check($validated['password'] ?? '', $user->password)))) {
             return response()->json([
                 'success' => true,
                 'message' => 'If verification is required, an OTP has been generated.',
             ]);
         }
 
+        $emailKey = 'otp-email:' . hash('sha256', mb_strtolower($email));
+        if (RateLimiter::tooManyAttempts($emailKey, 3)) {
+            return response()->json(['success' => false, 'message' => 'Too many OTP requests.'], 429);
+        }
+        RateLimiter::hit($emailKey, 900);
         $code = (string) random_int(100000, 999999);
 
-        DB::transaction(function () use ($user, $code) {
+        $otpId = DB::transaction(function () use ($user, $code) {
+            User::whereKey($user->id)->lockForUpdate()->firstOrFail();
             // ยกเลิก OTP เดิมที่ยังไม่ได้ใช้
             DB::table('otp_codes')
                 ->where('user_id', $user->id)
@@ -65,7 +77,7 @@ class OtpController extends Controller
                     'updated_at' => now(),
                 ]);
 
-            DB::table('otp_codes')->insert([
+            return DB::table('otp_codes')->insertGetId([
                 'user_id' => $user->id,
                 'code_hash' => Hash::make($code),
                 'purpose' => self::PURPOSE,
@@ -77,13 +89,20 @@ class OtpController extends Controller
             ]);
         });
 
-        // สำหรับ Development เท่านั้น
-        // ห้ามบันทึก OTP ลง Log ใน Production
-        if (app()->environment('local')) {
-            Log::info('OpenBeauty DEV OTP', [
-                'user_id' => $user->id,
-                'code' => $code,
-            ]);
+        try {
+            $response = Http::withToken($apiKey)->acceptJson()->timeout(15)
+                ->post('https://api.resend.com/emails', [
+                    'from' => $sender,
+                    'to' => [$user->email],
+                    'subject' => 'Open Beauty verification code',
+                    'text' => "Your Open Beauty verification code is {$code}. It expires in 5 minutes. Do not share this code.",
+                ]);
+            if (!$response->successful() || !$response->json('id')) {
+                throw new \RuntimeException('Email delivery rejected');
+            }
+        } catch (\Throwable $e) {
+            DB::table('otp_codes')->where('id', $otpId)->update(['used_at' => now(), 'updated_at' => now()]);
+            return response()->json(['success' => false, 'message' => 'Email delivery unavailable. Please retry later.'], 503);
         }
 
         return response()->json([
@@ -100,6 +119,7 @@ class OtpController extends Controller
         $validated = $request->validate([
             'email' => ['required', 'email', 'max:255'],
             'code' => ['required', 'digits:6'],
+            'password' => ['nullable', 'string', 'max:255'],
         ]);
 
         $key = 'otp-verify:' . hash(
@@ -120,6 +140,10 @@ class OtpController extends Controller
                 ->first();
 
             if (!$user || $user->email_verified_at !== null) {
+                return false;
+            }
+
+            if ($user->isCustomer() && (!$user->password || !Hash::check($validated['password'] ?? '', $user->password))) {
                 return false;
             }
 

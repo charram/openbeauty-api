@@ -279,3 +279,9 @@ Route::middleware(['auth:sanctum','throttle:20,1'])->group(function () {
 require __DIR__.'/review_studio.php';
 
 require __DIR__.'/community_safety.php';
+
+Route::get('v1/profile/onboarding', function (\Illuminate\Http\Request $request) {
+    abort_unless($request->user()->isCustomer(), 403);
+    $row = \Illuminate\Support\Facades\DB::table('customer_onboarding_preferences')->where('user_id', $request->user()->id)->first();
+    return response()->json(['success' => true, 'data' => $row ? json_decode($row->preferences, true) : null]);
+})->middleware(['auth:sanctum', 'throttle:30,1']);

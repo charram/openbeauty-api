@@ -24,6 +24,7 @@ try{
   'GET api/v1/bookings'=>ClinicBookingController::class.'@mine',
   'POST api/v1/bookings'=>ClinicBookingController::class.'@store',
   'GET api/v1/admin/clinics/{clinic}/bookings'=>ClinicBookingController::class.'@clinic',
+  'POST api/v1/admin/clinics/{clinic}/bookings'=>ClinicBookingController::class.'@createForClinic',
   'PATCH api/v1/admin/clinics/{clinic}/bookings/{booking}'=>ClinicBookingController::class.'@decide',
  ];
  $actualRoutes=[];$protected=true;$duplicates=false;
@@ -39,7 +40,7 @@ try{
   }
  }
  ksort($expectedRoutes);ksort($actualRoutes);
- $check('All four booking routes require Sanctum',!$duplicates&&$protected&&$actualRoutes===$expectedRoutes);
+ $check('All five booking routes require Sanctum',!$duplicates&&$protected&&$actualRoutes===$expectedRoutes);
 
  Schema::create('users',function(Blueprint $t){$t->id();$t->string('name');$t->string('role');$t->string('phone')->nullable();});
  Schema::create('clinics',function(Blueprint $t){$t->id();$t->string('name');$t->boolean('is_active');$t->text('upload_content');$t->time('open_time')->nullable();$t->time('close_time')->nullable();});
@@ -77,6 +78,42 @@ try{
  [$code]=$call($admin,'decide',['status'=>'rejected','version'=>0],901,$id);$check('Confirmed request cannot be overwritten by stale decision',$code===409);
  DB::table('clinic_user')->where('user_id',601)->where('clinic_id',901)->update(['is_active'=>false]);
  [$code]=$call($admin,'clinic',[],901);$check('Revoked membership immediately loses request access',$code===403);
+ $promoBody=array_replace($body,[
+    'offer_kind'=>'promotions',
+    'offer_id'=>'promo-901',
+    'request_key'=>'active-promo-test',
+    'appointment_date'=>'2026-12-30',
+    'appointment_time'=>'11:00'
+ ]);
+
+ [$code,$promo]=$call($a,'store',$promoBody);
+ $check('Active promotion can be booked',$code===201);
+
+ [$code]=$call($a,'store',array_replace($promoBody,[
+    'request_key'=>'after-expiry-date',
+    'appointment_date'=>'2027-01-02'
+ ]));
+ $check('Appointment after promotion end date rejected',$code===422);
+
+ \Carbon\Carbon::setTestNow(
+    \Carbon\Carbon::parse('2027-01-01 09:00','Asia/Bangkok')
+ );
+ \Carbon\CarbonImmutable::setTestNow(
+    \Carbon\CarbonImmutable::parse('2027-01-01 09:00','Asia/Bangkok')
+ );
+
+ $before=DB::table('clinic_booking_requests')->count();
+
+ [$code]=$call($a,'store',array_replace($promoBody,[
+    'request_key'=>'expired-promo-test',
+    'appointment_date'=>'2027-01-02'
+ ]));
+
+ $check('Expired promotion rejected',
+    $code===422 &&
+    DB::table('clinic_booking_requests')->count()===$before
+ );
+
  $report['result']=$report['failures']?'FAIL':'PASS';DB::disconnect('booking_test');
 }catch(\Throwable $e){$report['result']='TEST_STOPPED';$report['error_class']=get_class($e);$report['message']='Isolated test stopped; no production connection is configured.';}
 echo json_encode($report,JSON_PRETTY_PRINT).PHP_EOL;exit($report['result']==='PASS'?0:1);

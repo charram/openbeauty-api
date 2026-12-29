@@ -22,7 +22,14 @@ check(rejected(['promotions'=>[array_replace($offer,['start_date'=>'2026-12-03',
 check(rejected(['packages'=>[array_replace($offer,['service_ids'=>[],'sessions'=>0])]]),'Invalid sessions accepted.');
 $today=now('Asia/Bangkok')->format('Y-m-d');
 $items=[array_replace($offer,['id'=>'visible','start_date'=>$today,'end_date'=>$today]),array_replace($offer,['id'=>'hidden','active'=>false]),array_replace($offer,['id'=>'expired','end_date'=>'2000-01-01']),array_replace($offer,['id'=>'future','start_date'=>'2999-01-01'])];
-$public=Content::publicContent(json_encode(['presentation'=>['promotions'=>$items]]));
+$items[] = array_replace($offer, ['id'=>'pending','_moderation'=>['state'=>'pending']]);
+$items[] = array_replace($offer, ['id'=>'rejected','_moderation'=>['state'=>'rejected']]);
+$items[] = array_replace($offer, ['id'=>'missing_service','service_ids'=>['missing']]);
+$items[0]['_moderation'] = ['state'=>'approved'];
+$public=Content::publicContent(json_encode([
+    'services'=>[['id'=>'s1','name'=>'Test service','active'=>true,'_moderation'=>['state'=>'approved']]],
+    'presentation'=>['promotions'=>$items]
+]));
 check(array_column($public['presentation']['promotions'],'id')===['visible'],'Public visibility filter failed.');
 $both=Content::validate(['promotions'=>[$offer,array_replace($offer,['id'=>'p2'])]],[['id'=>'s1']]);
 check(count($both['promotions'])===2,'Same service cannot be linked to separate offers.');

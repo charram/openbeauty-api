@@ -21,7 +21,19 @@ class AuthController extends Controller
      */
 public function register(Request $request): JsonResponse
 {
+    $request->merge(['email' => Str::lower(trim((string) $request->input('email', '')))]);
     $validated = $request->validate([
+        'terms_accepted' => ['sometimes', 'accepted'],
+        'onboarding' => ['sometimes', 'array:interests,location_mode,area,notifications,location_consent,email,sms,language'],
+        'onboarding.interests' => ['sometimes', 'array', 'max:20'],
+        'onboarding.interests.*' => ['string', 'max:50'],
+        'onboarding.location_mode' => ['sometimes', 'in:current,permission,manual'],
+        'onboarding.area' => ['sometimes', 'string', 'max:50'],
+        'onboarding.notifications' => ['sometimes', 'boolean'],
+        'onboarding.location_consent' => ['sometimes', 'boolean'],
+        'onboarding.email' => ['sometimes', 'boolean'],
+        'onboarding.sms' => ['sometimes', 'boolean'],
+        'onboarding.language' => ['sometimes', 'string', 'max:10'],
         // รองรับ Flutter เดิมที่ส่ง name
         'name' => [
             'nullable',
@@ -50,6 +62,7 @@ public function register(Request $request): JsonResponse
             'email',
             'max:255',
             'unique:users,email',
+            function ($attribute, $value, $fail) { if (User::whereRaw('LOWER(email) = LOWER(?)', [$value])->exists()) $fail('Email already registered.'); },
         ],
 
         'password' => [
@@ -73,6 +86,20 @@ public function register(Request $request): JsonResponse
         $lastName = null;
     }
 
+    if ($fullName === '') { throw ValidationException::withMessages(['name' => ['Name is required.']]); }
+    if ($request->boolean('terms_accepted')) {
+        if (!\Illuminate\Support\Facades\Schema::hasTable('customer_onboarding_preferences')) {
+            return response()->json(['success' => false, 'message' => 'Registration service not ready.', 'code' => 'AUTH_SCHEMA_NOT_READY'], 503);
+        }
+        return \Illuminate\Support\Facades\DB::transaction(function () use ($validated, $fullName, $firstName, $lastName) {
+            $user = new User(['name' => $fullName, 'first_name' => $firstName, 'last_name' => $lastName, 'email' => $validated['email'], 'password' => $validated['password']]);
+            $user->role = User::ROLE_CUSTOMER;
+            $user->save();
+            \Illuminate\Support\Facades\DB::table('customer_onboarding_preferences')->insert(['user_id' => $user->id, 'preferences' => json_encode($validated['onboarding'] ?? [], JSON_THROW_ON_ERROR), 'created_at' => now(), 'updated_at' => now()]);
+            $token = $user->createToken('openbeauty-mobile')->plainTextToken;
+            return response()->json(['success' => true, 'data' => ['user' => $user, 'token' => $token, 'token_type' => 'Bearer', 'verification_required' => false]], 201);
+        });
+    }
     $user = User::create([
         'name' => $fullName,
         'first_name' => $firstName,
@@ -154,7 +181,8 @@ public function register(Request $request): JsonResponse
 
         $clinicInvitationAccepted = $user->isClinicAdmin()
             && !empty($user->getAttributes()['clinic_invite_accepted_at']);
-        if (!$emailVerified && !$phoneVerified && !$clinicInvitationAccepted) {
+        $noOtpCustomer = $user->isCustomer() && \Illuminate\Support\Facades\Schema::hasTable('customer_onboarding_preferences') && \Illuminate\Support\Facades\DB::table('customer_onboarding_preferences')->where('user_id', $user->id)->exists();
+        if (!$emailVerified && !$phoneVerified && !$clinicInvitationAccepted && !$noOtpCustomer) {
             return response()->json([
                 'success' => false,
                 'message' => 'Account verification required.',

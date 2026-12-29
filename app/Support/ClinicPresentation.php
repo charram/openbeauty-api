@@ -31,7 +31,27 @@ final class ClinicPresentation
                         ((($item['start_date'] ?? null) !== $today || empty($item['start_time']) || $minute >= $item['start_time']) &&
                          (($item['end_date'] ?? null) !== $today || empty($item['end_time']) || $minute < $item['end_time'])));
             }));
-            $content['presentation'][$kind] = array_map([ClinicCatalogModeration::class, 'withoutMetadata'], $visible);
+            $content['presentation'][$kind] = array_map(static function ($item) use ($kind) {
+                $item = ClinicCatalogModeration::withoutMetadata($item);
+                if ($kind === 'promotions') {
+                    foreach (['start', 'end'] as $edge) {
+                        $date = $item[$edge.'_date'] ?? null;
+                        $time = $item[$edge.'_time'] ?? null;
+                        $item[$edge.'_at'] = null;
+                        if ($date) {
+                            $at = new \DateTimeImmutable($date.' '.($time ?: '00:00'), new \DateTimeZone('Asia/Bangkok'));
+                            if ($edge === 'end' && !$time) $at = $at->modify('+1 day');
+                            $item[$edge.'_at'] = $at->format(DATE_ATOM);
+                        }
+                    }
+                    $item['status'] = 'active';
+                    $normal = $item['normal_price'] ?? null;
+                    $price = $item['price'] ?? null;
+                    $item['discount_percent'] = is_numeric($normal) && is_numeric($price) && $normal > 0 && $normal > $price
+                        ? (int) round(($normal - $price) / $normal * 100) : null;
+                }
+                return $item;
+            }, $visible);
         }
         return $content;
     }

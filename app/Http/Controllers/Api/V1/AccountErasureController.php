@@ -70,6 +70,24 @@ class AccountErasureController extends Controller {
   $contact=strtolower(trim($data['contact']));
   if (preg_match('/^0[0-9]{8,9}$/D',$contact)) $contact='+66'.substr($contact,1);
   abort_unless(filter_var($contact,FILTER_VALIDATE_EMAIL) || preg_match('/^\+[1-9][0-9]{7,14}$/D',$contact),422,'Enter a registered email or telephone number.');
+  // Fix12 password accounts may not have a verified email. Authenticate
+  // the existing customer rather than treating mailbox ownership as proof.
+  $password=$request->input('password');
+  if (is_string($password) && $password!=='' && strlen($password)<=1024 && filter_var($contact,FILTER_VALIDATE_EMAIL)) {
+   $key='erasure-password:'.hash('sha256',$contact);
+   if (!\Illuminate\Support\Facades\RateLimiter::tooManyAttempts($key,5)) {
+    \Illuminate\Support\Facades\RateLimiter::hit($key,600);
+    DB::transaction(function() use ($contact,$password) {
+     $users=\App\Models\User::where('role','customer')->whereRaw('lower(email) = ?',[$contact])->limit(2)->lockForUpdate()->get();
+     if ($users->count()!==1 || !\Illuminate\Support\Facades\Hash::check($password,$users->first()->password)) return;
+     $user=$users->first();
+     if (!DB::table('account_erasure_requests')->where('user_id',$user->id)->exists()) {
+      DB::table('account_erasure_requests')->insert(['user_id'=>$user->id,'status'=>'pending_review','created_at'=>now(),'updated_at'=>now()]);
+     }
+    });
+   }
+   return back()->with('submitted',true);
+  }
   // Rate-limit duplicate mail even when a caller changes IP addresses.
   $recent=DB::table('account_erasure_requests')->whereNull('user_id')
    ->where('contact',$contact)->where('created_at','>=',now()->subMinutes(10))->exists();

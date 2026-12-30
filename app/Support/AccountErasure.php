@@ -17,6 +17,7 @@ use Kreait\Firebase\Factory;
 final class AccountErasure
 {
     private const CLEAN = [
+        'customer_onboarding_preferences' => 'user_id',
         'favorites' => 'user_id',
         'notifications' => 'user_id',
         'otp_codes' => 'user_id',

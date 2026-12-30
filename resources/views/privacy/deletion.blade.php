@@ -8,7 +8,7 @@
 <p>คุณสามารถส่งคำขอจากเว็บไซต์นี้โดยไม่ต้องติดตั้งแอปใหม่ ทีมงานจะตรวจสอบตัวตนและข้อมูลที่เกี่ยวข้องก่อนดำเนินการลบ</p>
 <p>Submit an account deletion request without reinstalling the app. We verify your identity and review related records before deletion.</p>
 @if(session('submitted'))
-<p class="notice" role="status">ได้รับคำขอแล้ว หากอีเมลที่ระบุได้รับการยืนยันในระบบและการส่งอีเมลพร้อมใช้งาน จะได้รับลิงก์ยืนยันภายในอีเมล สำหรับคำขอด้วยเบอร์โทร ทีมงานต้องตรวจสอบตัวตนเพิ่มเติม / Request received. If eligible, check your registered email for a verification link. Phone requests require further identity verification.</p>
+<p class="notice" role="status">ระบบได้รับการส่งแบบฟอร์มแล้ว หากยืนยันด้วยรหัสผ่านสำเร็จ คำขอจะเข้าสู่การตรวจสอบ หากอีเมลที่ระบุได้รับการยืนยันในระบบและการส่งอีเมลพร้อมใช้งาน จะได้รับลิงก์ยืนยันภายในอีเมล สำหรับคำขอด้วยเบอร์โทร ทีมงานต้องตรวจสอบตัวตนเพิ่มเติม / Form submitted. If password authentication succeeded, the request is pending review. If eligible, check your registered email for a verification link. Phone requests require further identity verification.</p>
 @endif
 @if(session('verified'))<p class="notice" role="status">ยืนยันคำขอแล้ว รอทีมตรวจสอบ / Request verified. Review is pending.</p>@endif
 @foreach($errors->all() as $error)<p role="alert">{{ $error }}</p>@endforeach
@@ -17,6 +17,7 @@
 <label>อีเมลหรือเบอร์โทรที่ลงทะเบียน / Registered email or phone
 <input type="text" name="contact" required maxlength="255" autocomplete="off">
 </label>
+<label>รหัสผ่านบัญชี (สำหรับยืนยันตัวตนด้วยอีเมลและรหัสผ่าน) / Account password (optional)<input type="password" name="password" autocomplete="current-password" maxlength="1024"></label>
 <label><input type="checkbox" name="confirmation" value="1" required> ฉันต้องการขอลบบัญชีและข้อมูลที่เกี่ยวข้อง / I request removal of my account and associated data</label>
 <button type="submit">ส่งคำขอ / Submit request</button>
 </form>

@@ -47,10 +47,16 @@ final class CommunitySafetyController extends Controller
         $d=$r->validate(['type'=>['required',Rule::in(self::TYPES)],
             'id'=>['required','integer','min:1'],'reason'=>['required',Rule::in(self::REASONS)],
             'details'=>['nullable','string','max:1000']]);
+        $actor=$r->user();
+        abort_unless($actor,401);
+        BookingFlow::user($r,$actor->role==='clinic_admin'?'clinic':'customer',
+            $actor->role==='clinic_admin'?(int)($this->target($d['type'],(int)$d['id'])?->clinic_id??0):null);
+        $key=['reporter_id'=>$actor->id,'target_type'=>$d['type'],'target_id'=>(int)$d['id']];
+        $previous=DB::table('community_reports')->where($key)->first();
+        if($previous)return $this->ok(['report_id'=>(int)$previous->id,'status'=>$previous->status]);
         $type=$d['type']; $id=(int)$d['id']; $row=$this->target($type,$id);
         abort_unless($row,404);
-        $actor=$r->user(); $clinic=(int)$row->clinic_id;
-        abort_unless($actor,401);
+        $clinic=(int)$row->clinic_id;
         if ($type==='chat') {
             if ($actor->role==='customer') {
                 BookingFlow::user($r,'customer');
@@ -120,13 +126,27 @@ final class CommunitySafetyController extends Controller
         return $this->ok(['reviews'=>$reviews->items(),'clinics'=>$clinics->items(),
             'has_more'=>$reviews->hasMorePages()||$clinics->hasMorePages()]);
     }
+    public function mine(Request $r) {
+        CommunitySafety::ready();
+        $actor=$r->user(); abort_unless($actor,401);
+        abort_unless(in_array($actor->role,['customer','clinic_admin'],true),403);
+        $page=$r->validate(['page'=>['sometimes','integer','min:1']])['page']??1;
+        $rows=DB::table('community_reports')->where('reporter_id',$actor->id)->orderByDesc('id')
+            ->paginate(30,['id','target_type','target_id','status','resolution','created_at','resolved_at'],'page',$page);
+        return $this->ok(['reports'=>$rows->items(),'has_more'=>$rows->hasMorePages()]);
+    }
     public function unblock(Request $r) {
         CommunitySafety::ready(); $u=BookingFlow::user($r,'customer');
         $d=$r->validate(['type'=>['required',Rule::in(['review','clinic'])],'id'=>['required','integer','min:1']]);
-        if ($d['type']==='review') DB::table('community_review_blocks')->where('id',$d['id'])->where('user_id',$u->id)->delete();
+        if ($d['type']==='review') {
+            $scope=DB::table('community_review_blocks')->where('id',$d['id'])->where('user_id',$u->id);
+            abort_unless((clone $scope)->exists(),404);
+            $scope->delete();
+        }
         else {
             $row=DB::table('community_chat_blocks')->where('id',$d['id'])->where('customer_id',$u->id)->where('blocked_by','customer')->first();
-            if ($row) CommunitySafety::setChatBlock((int)$row->clinic_id,(int)$u->id,'customer',false);
+            abort_unless($row,404);
+            CommunitySafety::setChatBlock((int)$row->clinic_id,(int)$u->id,'customer',false);
         }
         return $this->ok(['unblocked'=>true]);
     }
@@ -156,6 +176,7 @@ final class CommunitySafetyController extends Controller
         CommunitySafety::ready(); $actor=BookingFlow::user($r,'owner');
         $d=$r->validate(['decision'=>['required',Rule::in(['hide','dismiss'])],
             'reason'=>['required','string','min:3','max:1000'],'target_version'=>['nullable','integer','min:1']]);
+        abort_unless(mb_strlen(trim($d['reason']))>=3,422,'moderation_reason_required');
         $status=DB::transaction(function() use($actor,$report,$d) {
             $q=DB::table('community_reports')->where('id',$report);
             $item=(clone $q)->lockForUpdate()->first(); abort_unless($item,404);
@@ -174,9 +195,44 @@ final class CommunitySafetyController extends Controller
             }
             $status=$d['decision']==='hide'?'hidden':'dismissed';
             $q->update(['status'=>$status,'moderator_id'=>$actor->id,'resolution'=>$d['reason'],'resolved_at'=>now(),'updated_at'=>now()]);
+            CommunitySafety::audit((int)$actor->id,$item->target_type,(int)$item->target_id,
+                'report.'.$status,$d['reason'],(int)$item->id,null,['target_version'=>$d['target_version']??null]);
             PlatformActivity::record((int)$actor->id,$report,'community.report.'.$status);
             return $status;
         },3);
         return $this->ok(['status'=>$status]);
+    }
+
+    public function restrictAccount(Request $r,int $report) {
+        CommunitySafety::ready(); $actor=BookingFlow::user($r,'owner');
+        $d=$r->validate(['action'=>['required',Rule::in(['suspend','resume'])],
+            'version'=>['required','integer','min:0'],'reason'=>['required','string','min:3','max:1000']]);
+        abort_unless(mb_strlen(trim($d['reason']))>=3,422,'moderation_reason_required');
+        return $this->ok(DB::transaction(function()use($actor,$report,$d) {
+            $item=DB::table('community_reports')->where('id',$report)->lockForUpdate()->first();
+            abort_unless($item,404);
+            $target=$this->target($item->target_type,(int)$item->target_id,true);
+            abort_unless($target && (int)$target->clinic_id===(int)$item->clinic_id,409,'target_changed');
+            $subject=match($item->target_type) {
+                'review'=>(int)$target->user_id,
+                'chat'=>$target->sender==='customer'?(int)$target->customer_id:0,
+                default=>0,
+            };
+            $user=$subject?DB::table('users')->where('id',$subject)->lockForUpdate()->first():null;
+            abort_unless($user && $user->role==='customer' && $subject!==(int)$actor->id,422,'customer_author_required');
+            $scope=DB::table('community_account_restrictions')->where('user_id',$subject);
+            $current=(clone $scope)->lockForUpdate()->first();
+            $version=(int)($current?->version??0);
+            abort_unless($version===(int)$d['version'],409,'restriction_changed_reload');
+            $suspended=$d['action']==='suspend';
+            if($current && (bool)$current->suspended===$suspended)return ['user_id'=>$subject,'suspended'=>$suspended,'version'=>$version];
+            $values=['suspended'=>$suspended,'version'=>$version+1,'moderator_id'=>$actor->id,'reason'=>$d['reason'],'updated_at'=>now()->utc()];
+            if($current)$scope->update($values);
+            else DB::table('community_account_restrictions')->insert($values+['user_id'=>$subject,'created_at'=>now()->utc()]);
+            CommunitySafety::audit((int)$actor->id,'account',$subject,'account.'.$d['action'],$d['reason'],
+                $report,$subject,['from_version'=>$version,'to_version'=>$version+1,'scope'=>'community_content_write']);
+            PlatformActivity::record((int)$actor->id,$subject,'community.account.'.$d['action']);
+            return ['user_id'=>$subject,'suspended'=>$suspended,'version'=>$version+1];
+        },3));
     }
 }

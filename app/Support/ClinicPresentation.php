@@ -24,6 +24,9 @@ final class ClinicPresentation
             $items = ClinicCatalogModeration::items($content, $kind);
             $visible = array_values(array_filter($items, static function ($item) use ($today, $liveServiceIds, $minute, $kind) {
                 return ClinicCatalogModeration::isPublic($item) && ($item['active'] ?? false)
+                    && self::validPublicSchedule($item)
+                    && is_numeric($item['price'] ?? null) && (float)$item['price'] >= 0
+                    && is_array($item['service_ids'] ?? [])
                     && array_diff(array_map('strval', $item['service_ids'] ?? []), $liveServiceIds) === []
                     && (empty($item['start_date']) || $item['start_date'] <= $today)
                     && (empty($item['end_date']) || $item['end_date'] >= $today)
@@ -54,6 +57,23 @@ final class ClinicPresentation
             }, $visible);
         }
         return $content;
+    }
+
+    private static function validPublicSchedule(array $item): bool
+    {
+        foreach (['start','end'] as $edge) {
+            $date=$item[$edge.'_date']??null;
+            $time=$item[$edge.'_time']??null;
+            if ($date !== null && $date !== '') {
+                if (!is_string($date)) return false;
+                $parsed=\DateTimeImmutable::createFromFormat('!Y-m-d',$date,new \DateTimeZone('Asia/Bangkok'));
+                if (!$parsed || $parsed->format('Y-m-d')!==$date) return false;
+            }
+            if ($time !== null && $time !== '') {
+                if (!$date || !is_string($time) || !preg_match('/^(?:[01][0-9]|2[0-3]):[0-5][0-9]$/D',$time)) return false;
+            }
+        }
+        return empty($item['start_date']) || empty($item['end_date']) || $item['start_date'] <= $item['end_date'];
     }
 
     public static function validate(array $input, array $services): array

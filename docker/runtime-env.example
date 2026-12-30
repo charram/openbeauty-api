@@ -1,0 +1,35 @@
+# Reference only. Do not bulk-import this example or replace existing secrets.
+# Keep all existing production credentials and integration variables in Render.
+# Runtime secrets must never be build arguments or committed .env files.
+APP_ENV=production
+APP_DEBUG=false
+APP_URL=https://openbeauty-api.onrender.com
+LOG_CHANNEL=stderr
+# Render supplies PORT automatically; the image defaults to 10000.
+# PHP_FPM_MAX_CHILDREN defaults to 2. Valid values: 1..32.
+# Measure actual worker RSS and leave room for Nginx, OPcache (128M) and the OS.
+# Retained memory_limit is 512M per worker; concurrent peak requests may require
+# a larger Render instance or a lower worker count. No fixed count guarantees RAM.
+PHP_FPM_MAX_CHILDREN=2
+
+# Keep the EXISTING APP_KEY, DB_URL or individual DB_* values; do not generate keys.
+# config/database.php reads DB_URL (not DATABASE_URL).
+# DB_CONNECTION=pgsql
+# DB_URL=<existing PostgreSQL connection URL, supplied as a runtime secret>
+# DB_SSLMODE=require (retain the existing provider-approved TLS configuration)
+
+# Firebase uses an existing regular secret FILE, readable by www-data.
+# FIREBASE_CREDENTIALS=<existing file path or /etc/secrets/existing-filename.json>
+# If retaining /app/storage/app/firebase/<filename>, mount the existing secret
+# at that exact path. Do not copy Firebase private keys into the image.
+
+# Preserve SANCTUM_STATEFUL_DOMAINS, SESSION_DRIVER, SESSION_DOMAIN,
+# SESSION_SECURE_COOKIE, SESSION_SAME_SITE, CACHE_STORE and QUEUE_CONNECTION.
+# Preserve SUPABASE_S3_ACCESS_KEY_ID, SUPABASE_S3_SECRET_ACCESS_KEY,
+# SUPABASE_S3_REGION, SUPABASE_S3_BUCKET, SUPABASE_S3_ENDPOINT, SUPABASE_S3_URL,
+# plus all existing mail, payment, push and other integration settings.
+# This server change does not start queue/scheduler workers.
+
+# Public local uploads: preserve /app/storage/app/public on a Render persistent
+# disk when the existing application uses local storage. Ephemeral uploads do
+# not survive container replacement. Existing Supabase storage stays unchanged.

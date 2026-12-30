@@ -10,6 +10,7 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Validator;
+use Illuminate\Support\Facades\Schema;
 use Kreait\Firebase\Factory;
 use Kreait\Firebase\Exception\Auth\FailedToVerifyToken;
 
@@ -108,20 +109,30 @@ class FirebaseAuthController extends Controller
             ]);
 
             $user = DB::transaction(function () use ($phone, $firebaseUid) {
+                abort_unless(Schema::hasColumns('social_accounts', ['identity_verified_at', 'identity_verification_method']),
+                    503, 'Phone identity verification requires the current schema.');
                 $user = User::where('phone', $phone)->lockForUpdate()->first();
 
                 if ($user && !$user->isCustomer()) {
                     throw new \DomainException('Customer account required.');
                 }
-                if (!$user) {
+                $created = !$user;
+                if ($created) {
+                    if (SocialAccount::where('firebase_uid', $firebaseUid)->exists()) {
+                        throw new \DomainException('Phone identity requires reconciliation.');
+                    }
                     $user = User::create([
                         'name' => 'Open Beauty User',
                         'phone' => $phone,
                         'phone_verified_at' => now(),
                     ])->refresh();
-                } elseif (!$user->phone_verified_at) {
-                    $user->phone_verified_at = now();
-                    $user->save();
+                } else {
+                    $trusted = SocialAccount::where('user_id', $user->id)->where('provider', 'phone')
+                        ->where('firebase_uid', $firebaseUid)->whereNotNull('identity_verified_at')
+                        ->whereIn('identity_verification_method', ['firebase_account_creation', 'password_and_firebase'])->exists();
+                    if (!$trusted || !$user->phone_verified_at) {
+                        throw new \DomainException('Legacy phone identity requires account recovery.');
+                    }
                 }
 
                 if ($user->isCustomer()) {
@@ -129,10 +140,19 @@ class FirebaseAuthController extends Controller
                         || SocialAccount::where('user_id',$user->id)->where('provider','phone')->where('firebase_uid','<>',$firebaseUid)->exists()) {
                         throw new \DomainException('Phone identity requires reconciliation.');
                     }
-                    $link=SocialAccount::firstOrCreate(
-                        ['provider'=>'phone','firebase_uid'=>$firebaseUid],
-                        ['user_id'=>$user->id,'provider_user_id'=>$firebaseUid]
-                    );
+                    if ($created) {
+                        $link = new SocialAccount();
+                        $link->user_id = $user->id;
+                        $link->provider = 'phone';
+                        $link->provider_user_id = $firebaseUid;
+                        $link->firebase_uid = $firebaseUid;
+                        $link->identity_verified_at = now();
+                        $link->identity_verification_method = 'firebase_account_creation';
+                        $link->save();
+                    } else {
+                        $link = SocialAccount::where('user_id', $user->id)->where('provider', 'phone')
+                            ->where('firebase_uid', $firebaseUid)->firstOrFail();
+                    }
                     if ((int)$link->user_id !== (int)$user->id) throw new \DomainException('Phone identity requires reconciliation.');
                 }
                 return $user;
@@ -144,7 +164,7 @@ class FirebaseAuthController extends Controller
             ]);
 
             $token = $user
-                ->createToken('open-beauty-mobile')
+                ->createToken('open-beauty-mobile', \App\Support\AccountErasureIdentity::tokenAbilities($user, 'firebase'))
                 ->plainTextToken;
 
             Log::info('OTP VERIFY: Sanctum token created', [
@@ -170,7 +190,7 @@ class FirebaseAuthController extends Controller
             ]);
 
         } catch (\DomainException $e) {
-            return response()->json(['success'=>false,'message'=>'Customer identity requires verification.'], 403);
+            return response()->json(['success'=>false,'message'=>'Customer identity requires verification.','code'=>'identity_recovery_required'], 403);
         } catch (FailedToVerifyToken $e) {
             Log::warning('OTP VERIFY: Invalid Firebase token', [
             ]);

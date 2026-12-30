@@ -1,0 +1,18 @@
+# Reference for the existing service. Review manually; do not create a second service.
+# Existing dashboard secrets and integrations must be retained, not regenerated.
+services:
+  - type: web
+    name: openbeauty-api
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    autoDeployTrigger: 'off'
+    healthCheckPath: /up
+    maxShutdownDelaySeconds: 210
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: APP_DEBUG
+        value: 'false'
+      - key: LOG_CHANNEL
+        value: stderr

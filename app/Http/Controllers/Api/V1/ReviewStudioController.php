@@ -43,6 +43,7 @@ final class ReviewStudioController extends Controller {
         $service=null;
         if($c) foreach($this->services($c) as $s) if((string)$s['id']===(string)$row->service_id){$service=$s;break;}
         return ['id'=>(int)$row->id,'clinic_id'=>(int)$row->clinic_id,'clinic_name'=>$c?->name,'clinic_logo'=>$c?->logo,
+            'content_review_flags'=>CommunitySafety::contentIssues($row->title.' '.$row->description),
             'service_id'=>$row->service_id,'service_name'=>$service&&ClinicCatalogModeration::isPublic($service)?$service['name']:null,'service_available'=>$service!==null&&ClinicCatalogModeration::isPublic($service),
             'title'=>$row->title,'description'=>$row->description,'category'=>$row->category,'kind'=>$row->kind,
             'tags'=>json_decode($row->tags,true)?:[],'media'=>$this->safeMedia($row->media),'cover_index'=>(int)$row->cover_index,
@@ -175,6 +176,7 @@ final class ReviewStudioController extends Controller {
         return $this->ok($this->listed(DB::table('clinic_showcases')->where('state',$state),$this->page($r)));
     }
     public function moderate(Request $r,int $post) {
+        CommunitySafety::ready();
         abort_unless(SuperAdminAccess::allows($r->user()),403);
         $d=$r->validate(['version'=>['required','integer','min:1'],'decision'=>['required',Rule::in(['published','rejected'])],
             'reason'=>['nullable','string','max:2000',Rule::requiredIf($r->input('decision')==='rejected')]]);
@@ -185,12 +187,17 @@ final class ReviewStudioController extends Controller {
             abort_unless((int)$row->version===(int)$d['version'],409,'content_changed_reload');
             abort_unless(in_array($row->state,['pending','published'],true),409,'invalid_state');
             if($d['decision']==='published'){
+                $issues=CommunitySafety::contentIssues($row->title.' '.$row->description);
+                abort_if($issues!==[] && mb_strlen(trim($d['reason']??''))<3,422,'content_claims_require_review_reason');
                 abort_unless($row->consent && $row->community_consent_at!==null &&
                     CommunitySafety::validShowcaseMedia(json_decode($row->media,true)?:[],$row->kind),422,'invalid_publication');
                 abort_unless(collect($this->services($c))->contains(fn($s)=>(string)$s['id']===$row->service_id&&ClinicCatalogModeration::isPublic($s)),422,'service_unavailable');
             }
             DB::table('clinic_showcases')->where('id',$post)->update(['state'=>$d['decision'],'moderation_reason'=>$d['reason']??null,
                 'moderated_by'=>$r->user()->id,'published_at'=>$d['decision']==='published'?now():null,'version'=>$row->version+1,'updated_at'=>now()]);
+            CommunitySafety::audit((int)$r->user()->id,'showcase',$post,'showcase.'.$d['decision'],
+                $d['reason']??'Consent, media and publication prerequisites reviewed.',null,null,
+                ['version'=>$row->version,'content_review_flags'=>CommunitySafety::contentIssues($row->title.' '.$row->description)]);
             return DB::table('clinic_showcases')->where('id',$post)->first();
         });return $this->ok(['post'=>$this->post($row)]);
     }

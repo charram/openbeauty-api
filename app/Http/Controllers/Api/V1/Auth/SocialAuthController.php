@@ -126,8 +126,15 @@ class SocialAuthController extends Controller
                 ], 403);
             }
 
+            $authenticated = $claims['auth_time'] ?? null;
+            if ($authenticated instanceof \DateTimeInterface) $authenticated = $authenticated->getTimestamp();
+            $fresh = (is_int($authenticated) || (is_string($authenticated) && ctype_digit($authenticated)))
+                && (int) $authenticated >= time() - 600 && (int) $authenticated <= time() + 60;
+            $uniqueIdentity = !SocialAccount::where('firebase_uid', $firebaseUid)->where('user_id', '<>', $user->id)->exists();
+            $abilities = $fresh && $uniqueIdentity
+                ? \App\Support\AccountErasureIdentity::tokenAbilities($user, 'firebase') : ['*'];
             $token = $user
-                ->createToken('open-beauty-social')
+                ->createToken('open-beauty-social', $abilities)
                 ->plainTextToken;
 
             return response()->json([

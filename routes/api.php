@@ -158,6 +158,7 @@ Route::prefix('v1')
         Route::get('/profile', [ProfileController::class, 'show']);
         Route::get('/profile/deletion-request', [\App\Http\Controllers\Api\V1\AccountErasureController::class, 'status']);
         Route::post('/profile/deletion-request', [\App\Http\Controllers\Api\V1\AccountErasureController::class, 'store'])->middleware('throttle:5,1');
+        Route::post('/profile/deletion-request/reauthenticate', [\App\Http\Controllers\Api\V1\AccountErasureController::class, 'reauthenticate'])->middleware('throttle:5,1');
 
         // Update current user profile
         Route::put('/profile', [ProfileController::class, 'update']);

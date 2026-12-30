@@ -195,7 +195,8 @@ public function register(Request $request): JsonResponse
 
         // 7. สร้าง Laravel Sanctum Token
         $token = $user->createToken(
-            'openbeauty-mobile'
+            'openbeauty-mobile',
+            \App\Support\AccountErasureIdentity::tokenAbilities($user, 'password')
         )->plainTextToken;
 
         // 8. ส่งข้อมูลกลับ Flutter

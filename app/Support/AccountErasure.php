@@ -5,10 +5,6 @@ namespace App\Support;
 use App\Models\User;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
-use Illuminate\Support\Facades\Storage;
-use Illuminate\Support\Facades\Http;
-use Kreait\Firebase\Exception\Auth\UserNotFound;
-use Kreait\Firebase\Factory;
 
 /**
  * Explicit, fail-closed deletion for customers without booking or financial
@@ -38,18 +34,33 @@ final class AccountErasure
         $blocks = [];
         $counts = [];
         $external = [];
-        if (!$user || $user->role !== 'customer') {
+        if (!$user || $user->role !== 'customer' || (int)($row->user_id ?? 0) !== (int)$user->id) {
             return ['blockers' => ['verified_customer_required'], 'counts' => [], 'external' => []];
         }
         if ($row->status !== 'under_review') $blocks[] = 'review_required';
         if (DB::connection()->getDriverName() !== 'pgsql') {
             return ['blockers' => ['postgresql_required'], 'counts' => [], 'external' => []];
         }
+        foreach (['account_erasure_jobs','account_erasure_events','customer_push_devices','clinic_push_subscriptions','sessions','personal_access_tokens','password_reset_tokens'] as $table) {
+            if (!Schema::hasTable($table)) $blocks[]='schema_check:'.$table;
+        }
+        if (!Schema::hasColumn('account_erasure_jobs','execution_token')) $blocks[]='schema_check:account_erasure_jobs.execution_token';
+        try {
+            if (!in_array($row->identity_method ?? null,['password','firebase','verified_email_link'],true)
+                || !($row->identity_verified_at ?? null) || !is_string($row->identity_fingerprint ?? null)
+                || !hash_equals(AccountErasureIdentity::fingerprint($user),$row->identity_fingerprint)) $blocks[]='identity_verification_required';
+            if (!($row->approved_at ?? null) || !($row->reviewed_at ?? null) || !($row->reviewed_by ?? null)
+                || !DB::table('users')->where('id',$row->reviewed_by)->where('role','super_admin')->exists()
+                || !($row->identity_verified_at ?? null)
+                || \Carbon\CarbonImmutable::parse($row->approved_at,'UTC')->lessThan(\Carbon\CarbonImmutable::parse($row->identity_verified_at,'UTC'))
+                || \Carbon\CarbonImmutable::parse($row->identity_verified_at,'UTC')->isFuture()) $blocks[]='super_admin_approval_required';
+        } catch (\Throwable) { $blocks[]='identity_verification_required'; }
+        $usersSchema=DB::selectOne("select n.nspname as name from pg_class c join pg_namespace n on n.oid=c.relnamespace where c.oid=to_regclass('users')");
         $refs = DB::select("SELECT ns.nspname AS schema_name, rel.relname AS table_name, att.attname AS column_name, cardinality(c.conkey) AS key_size, target.attname AS target_column FROM pg_constraint c JOIN pg_class rel ON rel.oid=c.conrelid JOIN pg_namespace ns ON ns.oid=rel.relnamespace JOIN pg_attribute att ON att.attrelid=c.conrelid AND att.attnum=c.conkey[1] JOIN pg_attribute target ON target.attrelid=c.confrelid AND target.attnum=c.confkey[1] WHERE c.contype='f' AND c.confrelid=to_regclass('users')");
         if (!$refs) $blocks[] = 'foreign_key_inventory_empty';
         foreach ($refs as $ref) {
             $key = $ref->schema_name.'.'.$ref->table_name.'.'.$ref->column_name;
-            if ((int)$ref->key_size !== 1 || $ref->target_column !== 'id' || $ref->schema_name !== 'public') {
+            if ((int)$ref->key_size !== 1 || $ref->target_column !== 'id' || $ref->schema_name !== ($usersSchema->name ?? null)) {
                 $blocks[] = 'unsupported_reference:'.$key;
                 continue;
             }
@@ -57,6 +68,7 @@ final class AccountErasure
             $counts[$key] = $n;
             if ($n && (self::CLEAN[$ref->table_name] ?? null) !== $ref->column_name
                 && !($ref->table_name === 'account_erasure_requests' && $ref->column_name === 'user_id')
+                && !($ref->table_name === 'account_erasure_jobs' && $ref->column_name === 'user_id')
                 && !($ref->table_name === 'community_review_blocks' && $ref->column_name === 'blocked_user_id')) {
                 $blocks[] = 'retention_review:'.$key;
             }
@@ -86,12 +98,26 @@ final class AccountErasure
         if (Schema::hasColumn('clinic_access_events','actor_id') && DB::table('clinic_access_events')->where('actor_id',$user->id)->exists()) {
             $blocks[]='retention_review:clinic_access_events.actor_id';
         }
-        if ($user->phone && !($counts['social_accounts'] ?? 0)) $blocks[] = 'phone_identity_requires_fresh_login';
-        if ($user->phone || ($counts['social_accounts'] ?? 0)) $external[] = 'firebase';
-        if ($user->avatar_path) {
-            if (!$this->validAvatar($user)) $blocks[] = 'unrecognized_avatar_path';
-            else $external[] = 'avatar';
+        $identities=(new AccountErasureIdentity())->linkedUids($user);
+        array_push($blocks,...$identities['blockers']);
+        if ($identities['uids']) $external[]='firebase';
+        $media=(new AccountErasureMedia())->avatar($user);
+        array_push($blocks,...$media['blockers']);
+        if ($media['targets']) $external[]='avatar';
+        foreach (['community_account_restrictions'=>['user_id'],'community_moderation_events'=>['actor_id','subject_user_id']] as $table=>$columns) {
+            foreach ($columns as $column) {
+                if (!Schema::hasColumn($table,$column)) { $blocks[]='schema_check:'.$table.'.'.$column; continue; }
+                $counts[$table.'.'.$column]=DB::table($table)->where($column,$user->id)->count();
+                if ($counts[$table.'.'.$column]) $blocks[]='retention_review:'.$table.'.'.$column;
+            }
         }
+        if (Schema::hasTable('community_reports')) {
+            $reviews=DB::table('reviews')->where('user_id',$user->id)->select('id');
+            $messages=DB::table('clinic_chat_messages')->where('customer_id',$user->id)->select('id');
+            if (DB::table('community_reports')->where('target_type','review')->whereIn('target_id',$reviews)->exists()
+                || DB::table('community_reports')->whereIn('target_type',['chat','chat_message'])->whereIn('target_id',$messages)->exists()) $blocks[]='retention_review:reported_content';
+        }
+        if ($user->email && DB::table('users')->whereRaw('lower(email) = ?',[strtolower($user->email)])->where('id','<>',$user->id)->exists()) $blocks[]='shared_email_identity';
         if (Schema::hasTable('customer_saved_cards')) {
             foreach (DB::table('customer_saved_cards')->where('user_id', $user->id)->get() as $card) {
                 if ($card->status === 'created' && !$card->provider_customer_id && !$card->provider_card_id
@@ -103,120 +129,138 @@ final class AccountErasure
                 } else $blocks[]='saved_card_provider_cleanup_required';
             }
         }
-        return ['blockers'=>array_values(array_unique($blocks)), 'counts'=>$counts, 'external'=>array_values(array_unique($external))];
+        $retained=array_values(array_filter(array_unique($blocks),fn($block)=>str_starts_with($block,'retention_review:')));
+        return ['blockers'=>array_values(array_unique($blocks)), 'counts'=>$counts, 'external'=>array_values(array_unique($external)),
+            'erasable'=>array_intersect_key($counts,self::CLEAN),'retained'=>$retained,'retention_policy_required'=>$retained!==[],
+            'identity'=>['linked_firebase_accounts'=>count($identities['uids'])],'media'=>['owned_avatars'=>count($media['targets'])]];
     }
 
-    private function validAvatar(object $user): bool
+
+    private function targets(object $user): array
     {
-        return OwnedMediaPath::allows($user->avatar_path, 'supabase-avatars/'.$user->id);
+        $targets = [];
+        $identity = (new AccountErasureIdentity())->linkedUids($user);
+        abort_if($identity['blockers'] !== [],409,'identity_reconciliation_required');
+        foreach($identity['uids'] as $uid)$targets[]=['kind'=>'firebase','uid'=>$uid];
+        $media=(new AccountErasureMedia())->avatar($user);
+        abort_if($media['blockers'] !== [],409,'avatar_ownership_changed');
+        array_push($targets,...$media['targets']);
+        foreach(DB::table('customer_saved_cards')->where('user_id',$user->id)->whereNotNull('provider_customer_id')->orderBy('id')->get() as $card){
+            $targets[]=['kind'=>'saved_card','card_id'=>(string)$card->id,'mode'=>$card->mode,
+                'customer_id'=>$card->provider_customer_id,'provider_card_id'=>$card->provider_card_id];
+        }
+        return $targets;
+    }
+
+    private function event(int $request, ?int $actor, string $action, array $details=[]): void
+    {
+        DB::table('account_erasure_events')->insert(['request_id'=>$request,'actor_user_id'=>$actor,
+            'action'=>$action,'details'=>json_encode($details,JSON_THROW_ON_ERROR),'created_at'=>now()->utc()]);
     }
 
     public function execute(int $id, bool $maintenance = false): void
     {
-        abort_unless(config('account_erasure.enabled', false), 409, 'Deletion execution disabled.');
-        if (!$maintenance) abort_unless(config('account_erasure.web_enabled', false), 409, 'Use maintenance command.');
-        if ($maintenance) {
-            abort_unless(app()->runningInConsole() && app()->isDownForMaintenance(), 409, 'Maintenance mode required.');
-        }
-        DB::transaction(function () use ($id, $maintenance) {
-            // Serialize operations for this request, then obtain the user lock
-            // in the same order as the authenticated request creator.
-            $candidate = DB::table('account_erasure_requests')->find($id);
-            abort_unless($candidate, 404);
-            if ($candidate->status === 'completed' && $candidate->user_id === null) return;
-            abort_if($candidate->user_id === null, 409, 'Verified customer required.');
-            $user = DB::table('users')->where('id', $candidate->user_id)->lockForUpdate()->first();
-            $row = DB::table('account_erasure_requests')->where('id', $id)->lockForUpdate()->first();
-            abort_unless($user && $row && (int)$row->user_id === (int)$user->id, 409);
-            $plan = $this->inspect($row, $user);
-            abort_if($plan['blockers'] !== [], 409, 'Unresolved dependencies; retention or provider review required.');
-            // Keep remote effects out of ordinary web requests; operator must
-            // drain HTTP/queue workers before running the maintenance command.
-            abort_if($plan['external'] !== [] && !$maintenance, 409, 'External cleanup requires maintenance command.');
-            if (in_array('saved_cards', $plan['external'], true)) $this->deleteSavedCards($user);
-            if (in_array('firebase', $plan['external'], true)) $this->deleteFirebase($user);
-            if (in_array('avatar', $plan['external'], true)) {
-                $disk = Storage::disk('supabase');
-                abort_unless($disk->delete($user->avatar_path) && !$disk->exists($user->avatar_path), 502, 'Avatar deletion not confirmed.');
+        abort_unless(config('account_erasure.enabled',false),409,'Deletion execution disabled.');
+        abort_unless(DB::connection()->getDriverName()==='pgsql',409,'PostgreSQL required.');
+        if($maintenance)abort_unless(app()->runningInConsole() && app()->isDownForMaintenance(),409,'Maintenance mode required.');
+        else abort_unless(config('account_erasure.web_enabled',false),409,'Use maintenance command.');
+        $execution=bin2hex(random_bytes(32));
+        $jobId=null;
+        try{
+            $work=DB::transaction(function()use($id,$maintenance,$execution,&$jobId){
+                $candidate=DB::table('account_erasure_requests')->find($id);
+                abort_unless($candidate,404);
+                if($candidate->status==='completed' && $candidate->user_id===null)return null;
+                abort_unless($candidate->user_id!==null,409,'Verified customer required.');
+                $user=DB::table('users')->where('id',$candidate->user_id)->lockForUpdate()->first();
+                $row=DB::table('account_erasure_requests')->where('id',$id)->lockForUpdate()->first();
+                abort_unless($user && $row && (int)$row->user_id===(int)$user->id,409,'erasure_identity_changed');
+                $plan=$this->inspect($row,$user);
+                abort_if($plan['blockers']!==[],409,'Unresolved dependencies; retention or provider review required.');
+                abort_if($plan['external']!==[] && !$maintenance,409,'External cleanup requires maintenance command.');
+                $targets=$this->targets($user);
+                $payload=['fingerprint'=>AccountErasureIdentity::fingerprint($user),'targets'=>$targets];
+                $job=DB::table('account_erasure_jobs')->where('request_id',$id)->lockForUpdate()->first();
+                $receipts=[];
+                if($job){
+                    abort_if($job->status==='running',409,'erasure_in_progress_or_reconciliation_required');
+                    abort_unless(in_array($job->status,['prepared','failed'],true),409,'erasure_job_requires_reconciliation');
+                    try{
+                        $wrapper=json_decode($job->payload,true,512,JSON_THROW_ON_ERROR);
+                        $saved=json_decode(\Illuminate\Support\Facades\Crypt::decryptString($wrapper['encrypted']),true,512,JSON_THROW_ON_ERROR);
+                        $receipts=json_decode($job->receipts??'[]',true,512,JSON_THROW_ON_ERROR);
+                    }catch(\Throwable){abort(409,'erasure_job_evidence_invalid');}
+                    abort_unless(is_array($receipts) && $saved===$payload,409,'erasure_targets_changed_reconcile');
+                    $jobId=(int)$job->id;
+                    DB::table('account_erasure_jobs')->where('id',$jobId)->update(['status'=>'running',
+                        'execution_token'=>$execution,'error_code'=>null,'updated_at'=>now()->utc()]);
+                }else{
+                    $jobId=DB::table('account_erasure_jobs')->insertGetId(['request_id'=>$id,'user_id'=>$user->id,
+                        'status'=>'running','execution_token'=>$execution,
+                        'payload'=>json_encode(['encrypted'=>\Illuminate\Support\Facades\Crypt::encryptString(json_encode($payload,JSON_THROW_ON_ERROR))],JSON_THROW_ON_ERROR),
+                        'receipts'=>'[]','started_at'=>now()->utc(),'created_at'=>now()->utc(),'updated_at'=>now()->utc()]);
+                }
+                $this->event($id,$row->reviewed_by,'execution_started',['external_targets'=>count($targets)]);
+                return ['user'=>$user,'targets'=>$targets,'receipts'=>$receipts,'fingerprint'=>$payload['fingerprint']];
+            },3);
+            if($work===null)return;
+            $provider=new AccountErasureExternal();
+            // Check every target before the first irreversible effect.
+            if($work['targets']!==[])$provider->preflight($work['user'],$work['targets']);
+            foreach($work['targets'] as $target){
+                $key=hash('sha256',json_encode($target,JSON_THROW_ON_ERROR));
+                if(isset($work['receipts'][$key]))continue;
+                $user=DB::table('users')->where('id',$work['user']->id)->first();
+                abort_unless($user && hash_equals($work['fingerprint'],AccountErasureIdentity::fingerprint($user)),409,'erasure_identity_changed');
+                $job=DB::table('account_erasure_jobs')->where('id',$jobId)->first();
+                abort_unless($job && $job->status==='running' && hash_equals($execution,(string)$job->execution_token),409,'erasure_execution_changed');
+                $provider->delete($user,$target);
+                DB::transaction(function()use($jobId,$execution,$key,$target,$id){
+                    $job=DB::table('account_erasure_jobs')->where('id',$jobId)->lockForUpdate()->first();
+                    abort_unless($job && $job->status==='running' && hash_equals($execution,(string)$job->execution_token),409,'erasure_execution_changed');
+                    $receipts=json_decode($job->receipts??'[]',true,512,JSON_THROW_ON_ERROR);
+                    $receipts[$key]=['kind'=>$target['kind'],'confirmed_at'=>now()->utc()->toIso8601String()];
+                    DB::table('account_erasure_jobs')->where('id',$jobId)->update(['receipts'=>json_encode($receipts,JSON_THROW_ON_ERROR),'updated_at'=>now()->utc()]);
+                    $this->event($id,null,'external_target_confirmed',['kind'=>$target['kind'],'target_digest'=>$key]);
+                },3);
             }
-            // Re-check after external calls: a conflicting new reference must
-            // stop the delete rather than silently cascade a financial record.
-            abort_if($this->inspect($row, $user)['blockers'] !== [], 409, 'Dependencies changed.');
-            foreach (self::CLEAN as $table => $column) {
-                DB::table($table)->where($column, $user->id)->delete();
+            DB::transaction(function()use($id,$jobId,$execution,$work){
+                $user=DB::table('users')->where('id',$work['user']->id)->lockForUpdate()->first();
+                $row=DB::table('account_erasure_requests')->where('id',$id)->lockForUpdate()->first();
+                $job=DB::table('account_erasure_jobs')->where('id',$jobId)->lockForUpdate()->first();
+                abort_unless($user && $row && (int)$row->user_id===(int)$user->id && $job
+                    && $job->status==='running' && hash_equals($execution,(string)$job->execution_token),409,'erasure_execution_changed');
+                abort_unless(hash_equals($work['fingerprint'],AccountErasureIdentity::fingerprint($user))
+                    && $this->targets($user)===$work['targets'],409,'erasure_identity_or_targets_changed');
+                abort_if($this->inspect($row,$user)['blockers']!==[],409,'Dependencies changed; keep evidence for reconciliation.');
+                $receipts=json_decode($job->receipts??'[]',true,512,JSON_THROW_ON_ERROR);
+                foreach($work['targets'] as $target)abort_unless(isset($receipts[hash('sha256',json_encode($target,JSON_THROW_ON_ERROR))]),409,'external_cleanup_not_confirmed');
+                $tokenIds=DB::table('personal_access_tokens')->where('tokenable_type',User::class)->where('tokenable_id',$user->id)->pluck('id');
+                DB::table('customer_push_devices')->whereIn('access_token_id',$tokenIds)->delete();
+                DB::table('clinic_push_subscriptions')->where('user_id',$user->id)->delete();
+                foreach(self::CLEAN as $table=>$column)DB::table($table)->where($column,$user->id)->delete();
+                DB::table('community_review_blocks')->where('blocked_user_id',$user->id)->delete();
+                DB::table('personal_access_tokens')->where('tokenable_type',User::class)->where('tokenable_id',$user->id)->delete();
+                DB::table('sessions')->where('user_id',$user->id)->delete();
+                if($user->email)DB::table('password_reset_tokens')->whereRaw('lower(email) = ?',[strtolower($user->email)])->delete();
+                DB::table('account_erasure_requests')->where('id',$id)->update(['user_id'=>null,'contact'=>null,
+                    'identity_fingerprint'=>null,'status'=>'completed','updated_at'=>now()->utc()]);
+                DB::table('account_erasure_jobs')->where('id',$jobId)->update(['user_id'=>null,'status'=>'completed',
+                    'execution_token'=>null,'payload'=>null,'error_code'=>null,'completed_at'=>now()->utc(),'updated_at'=>now()->utc()]);
+                abort_unless(DB::table('users')->where('id',$user->id)->where('role','customer')->delete()===1,409,'erasure_user_changed');
+                $this->event($id,$row->reviewed_by,'completed',['external_targets_confirmed'=>count($work['targets'])]);
+            },1);
+        }catch(\Throwable $error){
+            if($jobId!==null){
+                DB::transaction(function()use($jobId,$execution,$id){
+                    $scope=DB::table('account_erasure_jobs')->where('id',$jobId)->where('status','running')->where('execution_token',$execution);
+                    if((clone $scope)->lockForUpdate()->first()){
+                        $scope->update(['status'=>'failed','execution_token'=>null,'error_code'=>'erasure_step_unconfirmed','updated_at'=>now()->utc()]);
+                        $this->event($id,null,'execution_unconfirmed');
+                    }
+                },1);
             }
-            DB::table('community_review_blocks')->where('blocked_user_id',$user->id)->delete();
-            DB::table('personal_access_tokens')->where('tokenable_type', User::class)->where('tokenable_id', $user->id)->delete();
-            DB::table('sessions')->where('user_id', $user->id)->delete();
-            if ($user->email) DB::table('password_reset_tokens')->where('email', $user->email)->delete();
-            DB::table('account_erasure_requests')->where('id',$id)->update([
-                'user_id'=>null, 'contact'=>null, 'status'=>'completed', 'updated_at'=>now(),
-            ]);
-            abort_unless(DB::table('users')->where('id',$user->id)->where('role','customer')->delete() === 1, 409);
-        }, 1);
-    }
-
-    private function deleteSavedCards(object $user): void
-    {
-        abort_unless(GatewayPayments::ready('omise'),503,'Payment provider unavailable.');
-        $cards=DB::table('customer_saved_cards')->where('user_id',$user->id)->whereNotNull('provider_customer_id')->lockForUpdate()->get();
-        foreach ($cards as $card) {
-            abort_unless($card->mode===GatewayPayments::mode(),409,'Payment mode mismatch.');
-            $remote=GatewayPayments::omise('customers/'.rawurlencode($card->provider_customer_id));
-            CustomerSavedCards::metadata($remote,$card);
-            abort_if(DB::table('payment_gateway_sessions')->where('saved_card_id',$card->id)->exists(),409,'Payment history requires retention review.');
-            $response=Http::timeout(30)->connectTimeout(10)->withoutRedirecting()
-                ->withBasicAuth(config('payment_gateway.omise_secret'),'')->acceptJson()
-                ->delete('https://api.omise.co/customers/'.rawurlencode($card->provider_customer_id));
-            abort_unless($response->successful() && $response->json('deleted')===true
-                && $response->json('id')===$card->provider_customer_id,502,'Provider deletion not confirmed.');
-            // Persist the verified state in the same transaction, so the
-            // eventual account cleanup removes the local credential record.
-            DB::table('customer_saved_cards')->where('id',$card->id)->update([
-                'status'=>'created','provider_customer_id'=>null,'provider_card_id'=>null,
-                'consumed_token_hash'=>null,'expires_at'=>now()->subMinute(),'updated_at'=>now(),
-            ]);
-        }
-    }
-
-    private function deleteFirebase(object $user): void
-    {
-        $credentials = config('services.firebase.credentials');
-        abort_unless(is_string($credentials) && is_file($credentials), 503, 'Firebase credentials unavailable.');
-        $auth = (new Factory())->withServiceAccount($credentials)->createAuth();
-        $uids = DB::table('social_accounts')->where('user_id', $user->id)->pluck('firebase_uid')->all();
-        if ($user->phone) {
-            abort_unless($user->phone_verified_at && preg_match('/^\+[1-9]\d{7,14}$/D', $user->phone), 409, 'Unverified phone identity.');
-            // Never infer Firebase ownership from the phone number alone:
-            // an old number may have been reassigned to someone else.
-            try {
-                $phoneUid=$auth->getUserByPhoneNumber($user->phone)->uid;
-                abort_unless(in_array($phoneUid,$uids,true),409,'Phone identity must be linked by fresh login.');
-            } catch (UserNotFound $e) { /* Already absent; stored UIDs remain authoritative. */ }
-        }
-        $uids = array_unique($uids);
-        // Check ALL identities before deleting any. A Firebase user can be
-        // shared by login providers and must never delete another local user.
-        foreach ($uids as $uid) {
-            abort_unless(is_string($uid) && $uid !== '', 409, 'Invalid Firebase identity.');
-            abort_if(DB::table('social_accounts')->where('firebase_uid',$uid)->where('user_id','<>',$user->id)->exists(), 409, 'Shared Firebase identity.');
-            try { $remote = $auth->getUser($uid); }
-            catch (UserNotFound $e) { continue; }
-            if ($remote->phoneNumber) {
-                abort_if(DB::table('users')->where('phone',$remote->phoneNumber)->where('id','<>',$user->id)->exists(), 409, 'Shared phone identity.');
-            }
-            if ($remote->email) {
-                abort_if(DB::table('users')->whereRaw('lower(email) = ?', [strtolower($remote->email)])->where('id','<>',$user->id)->exists(), 409, 'Shared email identity.');
-            }
-        }
-        foreach ($uids as $uid) {
-            try {
-                $auth->revokeRefreshTokens($uid);
-                $auth->deleteUser($uid);
-            } catch (UserNotFound $e) { /* Already absent. */ }
-            try { $auth->getUser($uid); }
-            catch (UserNotFound $e) { continue; }
-            abort(502, 'Firebase deletion not confirmed.');
+            throw $error;
         }
     }
 }

@@ -90,6 +90,7 @@ final class BookingFlowController extends Controller {
         $stored = [];
         try {
             $row = DB::transaction(function () use ($actor, $booking, $data, $files, &$stored) {
+                \App\Support\CommunitySafety::requireTerms((int)$actor->id,$data['terms_version']??null);
                 $row = DB::table('clinic_booking_requests')->where('id', $booking)
                     ->where('user_id', $actor->id)->lockForUpdate()->first();
                 abort_unless($row, 404);

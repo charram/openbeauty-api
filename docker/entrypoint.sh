@@ -42,6 +42,15 @@ chown www-data:www-data storage storage/app storage/app/public storage/app/priva
 chmod 0770 storage storage/app storage/app/public storage/app/private storage/app/firebase
 
 if [[ -n "${FIREBASE_CREDENTIALS:-}" ]]; then
+    if ! test -f "$FIREBASE_CREDENTIALS" || ! test -r "$FIREBASE_CREDENTIALS"; then
+        echo 'ERROR: Firebase secret missing or unreadable by root.' >&2
+        exit 1
+    fi
+    if ! gosu www-data test -r "$FIREBASE_CREDENTIALS"; then
+        install -d -o root -g www-data -m 0750 /run/openbeauty-secrets
+        install -o root -g www-data -m 0440 "$FIREBASE_CREDENTIALS" /run/openbeauty-secrets/firebase-service-account.json
+        export FIREBASE_CREDENTIALS=/run/openbeauty-secrets/firebase-service-account.json
+    fi
     if ! gosu www-data test -f "$FIREBASE_CREDENTIALS" || ! gosu www-data test -r "$FIREBASE_CREDENTIALS"; then
         echo 'ERROR: The configured Firebase secret file must be a regular file readable by www-data.' >&2
         exit 1

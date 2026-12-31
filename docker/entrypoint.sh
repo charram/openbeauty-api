@@ -86,6 +86,16 @@ shutdown() {
 }
 trap 'shutdown; exit 0' TERM INT QUIT
 
+# Fix16: explicitly enabled production migrations.
+if [[ "${OPENBEAUTY_RUN_MIGRATIONS:-false}" == "true" ]]; then
+    echo '[Fix16] Running pending database migrations'
+    gosu www-data php artisan migrate --force || {
+        echo '[Fix16] Migration failed' >&2
+        exit 1
+    }
+    echo '[Fix16] Database migrations completed'
+fi
+
 php-fpm --nodaemonize &
 fpm_pid=$!
 nginx -g 'daemon off;' &

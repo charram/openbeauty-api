@@ -17,7 +17,7 @@ final class SendCustomerBookingPush implements ShouldQueue
 
     public int $tries = 3;
     public array $backoff = [30, 120];
-    public const KINDS = ['terms_offered', 'terms_accepted', 'booking_rejected', 'booking_cancelled'];
+    public const KINDS = ['terms_offered', 'terms_accepted', 'booking_rejected', 'booking_cancelled', 'visit_completed'];
 
     public function __construct(public int $userId, public string $eventKey)
     {
@@ -28,6 +28,19 @@ final class SendCustomerBookingPush implements ShouldQueue
     {
         if (!config('customer_push.enabled')) {
             return;
+        }
+
+        $isReviewInvitation = str_starts_with($this->eventKey, 'visit_completed_');
+        if ($isReviewInvitation) {
+            $event = DB::table('booking_flow_events as e')
+                ->join('clinic_booking_requests as b', 'b.id', '=', 'e.booking_id')
+                ->where('e.event_key', $this->eventKey)
+                ->where('e.kind', 'visit_completed')
+                ->where('b.user_id', $this->userId)
+                ->select('b.id')->first();
+            if (!$event || DB::table('reviews')->where('booking_id', $event->id)->exists()) {
+                return;
+            }
         }
 
         $ownerType = (new User())->getMorphClass();
@@ -49,7 +62,9 @@ final class SendCustomerBookingPush implements ShouldQueue
                 ->withServiceAccount(config('services.firebase.credentials'))
                 ->createMessaging();
             $message = CloudMessage::new()
-                ->withNotification(Notification::create('Open Beauty', 'คุณมีอัปเดตการนัดหมายใหม่'))
+                ->withNotification(Notification::create('Open Beauty', $isReviewInvitation
+                    ? 'ใช้บริการแล้วเป็นอย่างไรบ้าง? แตะเพื่อเขียนรีวิว'
+                    : 'คุณมีอัปเดตการนัดหมายใหม่'))
                 ->withData(['event_key' => $this->eventKey])
                 ->withAndroidConfig(AndroidConfig::fromArray([
                     'priority' => 'high',

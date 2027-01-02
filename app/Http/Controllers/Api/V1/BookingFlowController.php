@@ -325,10 +325,25 @@ final class BookingFlowController extends Controller {
         if($d['unread_only']??false){$q->whereNull('read.id');if($sharedReads)$q->whereNull('ar.id');}
         $readColumn=$sharedReads?DB::raw('COALESCE(read.read_at, ar.read_at) as read_at'):'read.read_at';
         $page=$q->orderByDesc('event.created_at')->orderByDesc('event.event_key')->paginate(20,['event.*','b.offer_name','b.clinic_id','b.quoted_price','c.name as clinic_name',$readColumn]);
+        // Review eligibility is independent of notification read state.
+        $reviewEnabled = $role === 'customer' && Schema::hasColumn('reviews', 'booking_id');
+        $reviewed = [];
+        if ($reviewEnabled) {
+            $reviewed = DB::table('reviews as rv')
+                ->join('clinic_booking_requests as rb', function ($join) {
+                    $join->on('rb.id', '=', 'rv.booking_id')
+                        ->on('rb.user_id', '=', 'rv.user_id')
+                        ->on('rb.clinic_id', '=', 'rv.clinic_id');
+                })
+                ->where('rv.user_id', $user->id)
+                ->whereIn('rv.booking_id', array_map(fn ($e) => $e->booking_id, $page->items()))
+                ->pluck('rv.booking_id')->map(fn ($id) => (int) $id)->all();
+        }
         $items=array_map(fn($e)=>['event_key'=>$e->event_key,'kind'=>$e->kind,'booking_id'=>(int)$e->booking_id,'clinic_id'=>(int)$e->clinic_id,
             'clinic_name'=>$e->clinic_name,'offer_name'=>$e->offer_name,'amount_satang'=>(json_decode($e->details,true)['terms']['total_satang']??json_decode($e->details,true)['amount_satang']??json_decode($e->details,true)['quoted_amount_satang']??null),
             'clinic_fee'=>$role==='customer'?null:(json_decode($e->details,true)['clinic_fee']??json_decode($e->details,true)['agreement_terms']['clinic_fee']??null),
-            'occurred_at'=>CarbonImmutable::parse($e->created_at,'UTC')->toIso8601String(),'read_at'=>$e->read_at],$page->items());
+            'occurred_at'=>CarbonImmutable::parse($e->created_at,'UTC')->toIso8601String(),'read_at'=>$e->read_at,
+            ...($role === 'customer' && $e->kind === 'visit_completed' ? ['can_review_visit' => $reviewEnabled && !in_array((int) $e->booking_id, $reviewed, true)] : [])],$page->items());
         return $this->json(['flow_version'=>1,'events'=>$items,'pagination'=>['current_page'=>$page->currentPage(),'last_page'=>$page->lastPage(),'total'=>$page->total()],
             'delivery_channel'=>'in_app_poll','push_delivered'=>false]);
     }
